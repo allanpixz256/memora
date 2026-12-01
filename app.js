@@ -33,9 +33,28 @@ const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^
 const mention = t => esc(t).replace(/@([\p{L}\d_]+)/gu, '<b class="mn">@$1</b>');
 
 const PH = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect width="400" height="300" fill="#d4d4d8"/><path d="M0 240l110-90 80 60 90-100 120 130v60H0z" fill="#a1a1aa"/><circle cx="300" cy="80" r="26" fill="#e4e4e7"/></svg>');
-window.imgErr = el => { el.onerror = null; el.src = PH; el.classList.add('ph-img'); };
-window.mediaErr = el => { el.onerror = null; el.poster = PH; el.classList.add('media-error'); };
+window.imgErr = el => {
+  if (!el.dataset.localFallback && el.dataset.localSrc) {
+    el.dataset.localFallback = 'true';
+    el.src = el.dataset.localSrc;
+    return;
+  }
+  el.onerror = null; el.src = PH; el.classList.add('ph-img');
+};
+window.mediaErr = el => {
+  if (!el.dataset.localFallback && el.dataset.localSrc) {
+    el.dataset.localFallback = 'true';
+    el.src = el.dataset.localSrc;
+    return;
+  }
+  el.onerror = null; el.poster = PH; el.classList.add('media-error');
+};
 window.avatarErr = el => {
+  if (!el.dataset.localFallback && el.dataset.localSrc) {
+    el.dataset.localFallback = 'true';
+    el.src = el.dataset.localSrc;
+    return;
+  }
   const parent = el.parentElement;
   el.remove();
   if (parent) parent.textContent = parent.dataset.initials || '';
@@ -91,6 +110,46 @@ const LOGO = `<svg class="logo" viewBox="0 0 32 32" fill="none" aria-hidden="tru
 
 /* ================= STATE ================= */
 const KEY = 'memora_v2';
+const DEFAULT_SUPABASE_URL = 'https://iesoscmflowsrpzbjzap.supabase.co';
+const DEFAULT_SUPABASE_KEY = 'sb_publishable_k0kzPlGx-tCWolVGmCjroA_usmLbDPs';
+const cloudConfig = window.MEMORA_CONFIG && typeof window.MEMORA_CONFIG === 'object'
+  ? window.MEMORA_CONFIG
+  : {};
+const SUPABASE_URL = typeof cloudConfig.SUPABASE_URL === 'string' && cloudConfig.SUPABASE_URL.trim()
+  ? cloudConfig.SUPABASE_URL.trim()
+  : DEFAULT_SUPABASE_URL;
+const SUPABASE_KEY = typeof cloudConfig.SUPABASE_KEY === 'string' && cloudConfig.SUPABASE_KEY.trim()
+  ? cloudConfig.SUPABASE_KEY.trim()
+  : DEFAULT_SUPABASE_KEY;
+let supabaseClient = null;
+let cloudSession = null;
+let cloudChannel = null;
+let cloudStatus = 'offline';
+let cloudStatusMessage = 'Changes are saved on this device.';
+let cloudSyncTimer = null;
+let cloudPullTimer = null;
+let cloudSyncPromise = null;
+let cloudPullPromise = null;
+let cloudActivationPromise = null;
+let cloudActiveUserId = '';
+let cloudFailureNotified = false;
+let suppressCloudSync = false;
+let cloudAuthListener = null;
+
+try {
+  if (window.supabase && typeof window.supabase.createClient === 'function') {
+    supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'pkce' }
+    });
+  } else {
+    cloudStatusMessage = 'Cloud library unavailable. You can continue offline.';
+  }
+} catch (error) {
+  console.error('Supabase client initialization failed:', error);
+  cloudStatus = 'error';
+  cloudStatusMessage = 'Cloud setup is unavailable. Changes remain on this device.';
+}
+
 const DEFAULT_DB = {
   user: null,
   theme: 'light',
@@ -99,10 +158,11 @@ const DEFAULT_DB = {
   users: {},
   circles: [],
   albums: [],
-  posts: []
+  posts: [],
+  cloudDeletes: []
 };
 
-const cloneDefaultDB = () => ({ ...DEFAULT_DB, users: {}, circles: [], albums: [], posts: [] });
+const cloneDefaultDB = () => ({ ...DEFAULT_DB, users: {}, circles: [], albums: [], posts: [], cloudDeletes: [] });
 let DB = (() => {
   try {
     const raw = window.localStorage.getItem(KEY);
@@ -120,6 +180,7 @@ let DB = (() => {
       users,
       circles: Array.isArray(saved.circles) ? saved.circles.filter(c => c && typeof c.id === 'string' && Array.isArray(c.members)) : [],
       albums: Array.isArray(saved.albums) ? saved.albums.filter(a => a && typeof a.id === 'string') : [],
+      cloudDeletes: Array.isArray(saved.cloudDeletes) ? saved.cloudDeletes.filter(item => item && typeof item.kind === 'string' && typeof item.id === 'string') : [],
       posts: Array.isArray(saved.posts) ? saved.posts.filter(p => p && typeof p.id === 'string' && Array.isArray(p.imgs)).map(p => ({
         ...p,
         likes: Array.isArray(p.likes) ? p.likes : [],
@@ -135,11 +196,731 @@ let DB = (() => {
 function saveDB() {
   try {
     window.localStorage.setItem(KEY, JSON.stringify(DB));
+    if (cloudSession && !suppressCloudSync) scheduleCloudSync();
     return true;
   } catch {
     toast('Storage unavailable or full — changes may not persist');
     return false;
   }
+}
+
+function cloudUuid() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return [...bytes].map((value, index) => `${index === 4 || index === 6 || index === 8 || index === 10 ? '-' : ''}${value.toString(16).padStart(2, '0')}`).join('');
+}
+
+const isCloudUuid = value => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(value || ''));
+const cloudErrorMessage = error => String(error?.message || error?.details || error?.hint || 'Cloud request failed.');
+const cloudReady = () => !!(supabaseClient && cloudSession?.user?.id);
+
+function setCloudStatus(state, message) {
+  cloudStatus = state;
+  if (message) cloudStatusMessage = message;
+  const status = $('#cloud-status');
+  if (status) {
+    status.dataset.state = cloudStatus;
+    status.textContent = cloudStatusMessage;
+  }
+}
+
+function cloudStatusHTML() {
+  const state = cloudReady() ? cloudStatus : (supabaseClient ? 'offline' : cloudStatus);
+  const message = cloudReady()
+    ? cloudStatusMessage
+    : (supabaseClient ? 'Sign in with email to sync circles and media across devices.' : cloudStatusMessage);
+  return `<div class="cloud-status" id="cloud-status" data-state="${esc(state)}">${esc(message)}</div>`;
+}
+
+function scheduleCloudSync() {
+  if (!cloudReady() || suppressCloudSync) return;
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => { syncCloudNow(); }, 650);
+}
+
+async function uploadCloudMedia(source, path, mime = 'application/octet-stream') {
+  if (!cloudReady()) throw new Error('Sign in before uploading media.');
+  if (!source) throw new Error('The selected media is unavailable.');
+  if (typeof source === 'string' && /^https?:\/\//i.test(source)) return { url: source, path: null };
+  let blob;
+  try {
+    if (source instanceof Blob) blob = source;
+    else if (typeof source === 'string') {
+      const response = await fetch(source);
+      if (!response.ok) throw new Error(`Media read failed (${response.status}).`);
+      blob = await response.blob();
+    } else throw new Error('The selected media format is unsupported.');
+  } catch (error) {
+    throw new Error(`Could not prepare media for upload: ${cloudErrorMessage(error)}`);
+  }
+  const { error } = await supabaseClient.storage
+    .from('memora-media')
+    .upload(path, blob, { contentType: mime || blob.type || 'application/octet-stream', upsert: true, cacheControl: '3600' });
+  if (error) throw error;
+  const { data } = supabaseClient.storage.from('memora-media').getPublicUrl(path);
+  if (!data?.publicUrl) throw new Error('Supabase did not return a public media URL.');
+  return { url: `${data.publicUrl}${data.publicUrl.includes('?') ? '&' : '?'}v=${Date.now()}`, path };
+}
+
+async function existingCloudId(table, localId) {
+  if (!localId || !cloudReady()) return null;
+  const { data, error } = await supabaseClient.from(table).select('id').eq('local_id', localId).maybeSingle();
+  if (error && error.code !== 'PGRST116') throw error;
+  return data?.id || null;
+}
+
+async function syncLocalToCloud() {
+  const authUser = cloudSession.user;
+  const authId = authUser.id;
+  const account = DB.users[me()];
+  if (!account) throw new Error('The signed-in profile is missing locally.');
+
+  let avatarUrl = account.photo?.startsWith('data:') ? (account.photoUrl || account.photo) : (account.photo || null);
+  if (avatarUrl?.startsWith('data:')) {
+    toast('Uploading profile photo…');
+    const uploaded = await uploadCloudMedia(avatarUrl, `${authId}/profile/avatar.jpg`, 'image/jpeg');
+    avatarUrl = uploaded.url;
+    account.photoUrl = avatarUrl;
+    account.localPhoto = account.photo;
+  }
+  const profileRow = {
+    id: authId,
+    display_name: account.name || authUser.user_metadata?.display_name || authUser.email || 'Member',
+    handle: account.handle || handleFor(account.name || 'Member', account.email || authUser.email || 'member'),
+    email: authUser.email || account.email || null,
+    phone: authUser.phone || account.phone || null,
+    avatar_url: avatarUrl,
+    color: account.color || '#3F3F46',
+    updated_at: new Date().toISOString()
+  };
+  const { error: profileError } = await supabaseClient.from('profiles').upsert(profileRow, { onConflict: 'id' });
+  if (profileError) throw profileError;
+  account.cloudId = authId;
+  if (avatarUrl && account.photo?.startsWith('data:')) account.photoUrl = avatarUrl;
+
+  for (const deletion of [...DB.cloudDeletes]) {
+    await applyCloudDelete(deletion);
+    DB.cloudDeletes = DB.cloudDeletes.filter(item => item !== deletion);
+  }
+
+  for (const circle of DB.circles.filter(item => item.members.includes(me()))) {
+    if (!circle.cloudId && !circle.ownerId) circle.ownerId = authId;
+    circle.cloudId = circle.cloudId || await existingCloudId('circles', circle.id) || cloudUuid();
+    let coverUrl = circle.cover?.startsWith('data:') ? (circle.coverUrl || circle.cover) : (circle.cover || null);
+    if (coverUrl?.startsWith('data:')) {
+      toast(`Uploading ${circle.name} background…`);
+      const uploaded = await uploadCloudMedia(coverUrl, `${authId}/circles/${circle.cloudId}/cover.jpg`, 'image/jpeg');
+      coverUrl = uploaded.url;
+      circle.coverUrl = coverUrl;
+    }
+    const circleRow = {
+      id: circle.cloudId,
+      local_id: circle.id,
+      name: circle.name,
+      emoji: circle.emoji || '',
+      cover_url: coverUrl,
+      invite_code: circle.code,
+      created_by: isCloudUuid(circle.ownerId) ? circle.ownerId : authId
+    };
+    const { error: circleError } = await supabaseClient.from('circles').upsert(circleRow, { onConflict: 'id' });
+    if (circleError) throw circleError;
+    if (circle.ownerId === authId) {
+      const { data: existingMember, error: memberLookupError } = await supabaseClient.from('circle_members')
+        .select('user_id').eq('circle_id', circle.cloudId).eq('user_id', authId).maybeSingle();
+      if (memberLookupError) throw memberLookupError;
+      if (!existingMember) {
+        const { error: memberError } = await supabaseClient.from('circle_members').insert({
+          circle_id: circle.cloudId,
+          user_id: authId,
+          role: 'owner'
+        });
+        if (memberError) throw memberError;
+      }
+    }
+    circle.cloudSynced = true;
+  }
+
+  const albumCloudIds = new Map();
+  for (const album of DB.albums) {
+    const circle = circleOf(album.circle);
+    if (!circle?.cloudId) continue;
+    album.cloudId = album.cloudId || await existingCloudId('albums', album.id) || cloudUuid();
+    if (!album.createdBy) album.createdBy = me();
+    albumCloudIds.set(album.id, album.cloudId);
+  }
+  for (const album of DB.albums) {
+    const circle = circleOf(album.circle);
+    if (!circle?.cloudId) continue;
+    const row = {
+      id: album.cloudId,
+      local_id: album.id,
+      circle_id: circle.cloudId,
+      parent_id: album.parent ? albumCloudIds.get(album.parent) || albumOf(album.parent)?.cloudId || null : null,
+      name: album.name,
+      created_by: isCloudUuid(album.createdBy) ? album.createdBy : authId
+    };
+    const { error } = await supabaseClient.from('albums').upsert(row, { onConflict: 'id' });
+    if (error) throw error;
+    album.cloudSynced = true;
+  }
+
+  const uploadItems = DB.posts
+    .filter(post => post.u === authId && post.imgs.length && post.imgs.some(image => !/^https?:\/\//i.test(image.url || '')))
+    .reduce((sum, post) => sum + post.imgs.length, 0);
+  let uploadedCount = 0;
+  for (const post of DB.posts) {
+    const circle = circleOf(post.circle);
+    const album = albumOf(post.album);
+    if (!circle?.cloudId || !album?.cloudId || post.u !== authId || !post.imgs.length) continue;
+    post.cloudId = post.cloudId || cloudUuid();
+    for (const [position, image] of post.imgs.entries()) {
+      let mediaUrl = image.url || '';
+      let mediaPath = image.cloudPath || null;
+      const isRemoteMedia = /^https?:\/\//i.test(mediaUrl);
+      if (!isRemoteMedia) {
+        image.localUrl = image.localUrl || mediaUrl;
+        uploadedCount += 1;
+        toast(`Uploading media ${uploadedCount} of ${Math.max(uploadItems, 1)}…`);
+        const path = `${authId}/circles/${circle.cloudId}/posts/${post.cloudId}/${position + 1}.${mediaExtension(image)}`;
+        const source = image.pendingFile || (image.localMediaKey ? await readCachedMedia(image.localMediaKey) : null) || mediaUrl;
+        const uploaded = await uploadCloudMedia(source || mediaUrl, path, image.mime || 'application/octet-stream');
+        mediaUrl = uploaded.url;
+        mediaPath = uploaded.path;
+        image.url = mediaUrl;
+        image.cloudPath = mediaPath;
+        delete image.pendingFile;
+      }
+      const row = {
+        id: image.cloudId || cloudUuid(),
+        post_id: post.cloudId,
+        local_post_id: post.id,
+        position: Number.isInteger(image.position) ? image.position : position,
+        circle_id: circle.cloudId,
+        album_id: album.cloudId,
+        user_id: authId,
+        caption: post.caption || '',
+        media_url: mediaUrl,
+        media_path: mediaPath,
+        media_type: isVideo(image) ? 'video' : 'image',
+        mime_type: image.mime || 'image/jpeg',
+        size: Number(image.size) || 0,
+        created_at: new Date(post.ts).toISOString()
+      };
+      const { data, error } = await supabaseClient.from('photos')
+        .upsert(row, { onConflict: 'post_id,position' })
+        .select('id')
+        .single();
+      if (error) throw error;
+      image.cloudId = data.id;
+      image.position = Number.isInteger(image.position) ? image.position : position;
+    }
+    const anchorPhotoId = post.imgs[0]?.cloudId;
+    if (!anchorPhotoId) continue;
+
+    if ((post.likes || []).includes(authId)) {
+      const { error } = await supabaseClient.from('reactions').upsert({
+        id: cloudUuid(),
+        post_id: post.cloudId,
+        photo_id: anchorPhotoId,
+        user_id: authId,
+        value: 'like'
+      }, { onConflict: 'post_id,user_id,value', ignoreDuplicates: true });
+      if (error) throw error;
+    } else {
+      const { error } = await supabaseClient.from('reactions').delete()
+        .eq('post_id', post.cloudId).eq('user_id', authId).eq('value', 'like');
+      if (error) throw error;
+    }
+
+    for (const comment of post.comments || []) {
+      if (comment.u !== authId) continue;
+      comment.cloudId = isCloudUuid(comment.cloudId) ? comment.cloudId : cloudUuid();
+      const { error } = await supabaseClient.from('comments').upsert({
+        id: comment.cloudId,
+        local_id: comment.id,
+        post_id: post.cloudId,
+        photo_id: anchorPhotoId,
+        user_id: comment.u,
+        content: comment.text,
+        created_at: new Date(comment.ts).toISOString()
+      }, { onConflict: 'post_id,local_id' });
+      if (error) throw error;
+    }
+    post.cloudSynced = true;
+  }
+
+  suppressCloudSync = true;
+  try { saveDB(); } finally { suppressCloudSync = false; }
+}
+
+async function syncCloudNow() {
+  if (!cloudReady()) return false;
+  if (cloudSyncPromise) return cloudSyncPromise;
+  cloudSyncPromise = (async () => {
+    setCloudStatus('syncing', 'Syncing your circles and media…');
+    try {
+      await syncLocalToCloud();
+      cloudFailureNotified = false;
+      setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
+      return true;
+    } catch (error) {
+      console.error('Supabase sync failed:', error);
+      setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
+      if (!cloudFailureNotified) {
+        cloudFailureNotified = true;
+        toast(`Cloud sync failed; changes are kept locally. ${cloudErrorMessage(error)}`);
+      }
+      return false;
+    } finally {
+      cloudSyncPromise = null;
+    }
+  })();
+  return cloudSyncPromise;
+}
+
+async function deleteCloudPost(post) {
+  if (!cloudReady() || !post?.cloudId) return;
+  const { error } = await supabaseClient.from('photos').delete().eq('post_id', post.cloudId);
+  if (error) throw error;
+  const paths = (post.imgs || []).map(image => image.cloudPath).filter(Boolean);
+  if (paths.length) {
+    const { error: storageError } = await supabaseClient.storage.from('memora-media').remove(paths);
+    if (storageError) throw storageError;
+  }
+}
+
+async function deleteCloudMedia(media) {
+  if (!cloudReady() || !media?.cloudId) return;
+  const { error } = await supabaseClient.from('photos').delete().eq('id', media.cloudId);
+  if (error) throw error;
+  if (media.cloudPath) {
+    const { error: storageError } = await supabaseClient.storage.from('memora-media').remove([media.cloudPath]);
+    if (storageError) throw storageError;
+  }
+}
+
+async function deleteCloudAlbum(album, descendants = []) {
+  if (!cloudReady() || !album?.cloudId) return;
+  const ids = [album, ...descendants].map(item => item.cloudId).filter(Boolean);
+  const posts = DB.posts.filter(post => ids.includes(albumOf(post.album)?.cloudId));
+  const paths = posts.flatMap(post => post.imgs.map(image => image.cloudPath).filter(Boolean));
+  const { error } = await supabaseClient.from('albums').delete().eq('id', album.cloudId);
+  if (error) throw error;
+  if (paths.length) {
+    const { error: storageError } = await supabaseClient.storage.from('memora-media').remove(paths);
+    if (storageError) throw storageError;
+  }
+}
+
+async function deleteCloudCircle(circle) {
+  if (!cloudReady() || !circle?.cloudId) return;
+  const albums = DB.albums.filter(album => album.circle === circle.id);
+  const albumIds = new Set(albums.map(album => album.cloudId));
+  const paths = DB.posts.filter(post => albumIds.has(albumOf(post.album)?.cloudId))
+    .flatMap(post => post.imgs.map(image => image.cloudPath).filter(Boolean));
+  if (circle.ownerId && circle.cloudId) paths.push(`${circle.ownerId}/circles/${circle.cloudId}/cover.jpg`);
+  const { error } = await supabaseClient.from('circles').delete().eq('id', circle.cloudId);
+  if (error) throw error;
+  if (paths.length) {
+    const { error: storageError } = await supabaseClient.storage.from('memora-media').remove(paths);
+    if (storageError) throw storageError;
+  }
+}
+
+function queueCloudDelete(kind, id, paths = []) {
+  if (!id) return;
+  DB.cloudDeletes = Array.isArray(DB.cloudDeletes) ? DB.cloudDeletes : [];
+  if (!DB.cloudDeletes.some(item => item.kind === kind && item.id === id)) {
+    DB.cloudDeletes.push({ kind, id, paths: paths.filter(Boolean) });
+  }
+}
+
+async function applyCloudDelete(deletion) {
+  const table = deletion.kind === 'circle' ? 'circles' : deletion.kind === 'album' ? 'albums' : 'photos';
+  let query = supabaseClient.from(table).delete();
+  if (deletion.kind === 'post') query = query.eq('post_id', deletion.id);
+  else query = query.eq('id', deletion.id);
+  const { error } = await query;
+  if (error) throw error;
+  if (deletion.paths?.length) {
+    const { error: storageError } = await supabaseClient.storage.from('memora-media').remove(deletion.paths);
+    if (storageError) throw storageError;
+  }
+}
+
+function remapLocalUser(previousId, nextId) {
+  if (!previousId || previousId === nextId) return;
+  const previous = DB.users[previousId];
+  if (previous) {
+    delete DB.users[previousId];
+    DB.users[nextId] = { ...(DB.users[nextId] || {}), ...previous, id: nextId };
+  }
+  DB.circles.forEach(circle => {
+    circle.members = [...new Set((circle.members || []).map(id => id === previousId ? nextId : id))];
+    if (circle.ownerId === previousId) circle.ownerId = nextId;
+  });
+  DB.posts.forEach(post => {
+    if (post.u === previousId) post.u = nextId;
+    post.likes = (post.likes || []).map(id => id === previousId ? nextId : id);
+    (post.comments || []).forEach(comment => { if (comment.u === previousId) comment.u = nextId; });
+  });
+}
+
+function adoptAuthenticatedProfile(session) {
+  const authUser = session.user;
+  const authId = authUser.id;
+  const email = String(authUser.email || '').toLowerCase();
+  let account = DB.users[DB.user] || Object.values(DB.users).find(user => user.email && user.email.toLowerCase() === email);
+  const oldId = account?.id;
+  const name = account?.name || authUser.user_metadata?.display_name || email.split('@')[0] || 'Member';
+  if (oldId && oldId !== authId) remapLocalUser(oldId, authId);
+  account = DB.users[authId] || account || {
+    id: authId,
+    name,
+    handle: handleFor(name, email || name),
+    color: '#3F3F46',
+    email,
+    phone: authUser.phone || '',
+    photo: ui.pendingProfilePhoto || ''
+  };
+  account.id = authId;
+  account.name = account.name || name;
+  account.handle = account.handle || handleFor(account.name, email || account.name);
+  account.email = email || account.email || '';
+  account.phone = authUser.phone || account.phone || '';
+  if (!account.photo && ui.pendingProfilePhoto) account.photo = ui.pendingProfilePhoto;
+  DB.users[authId] = account;
+  DB.user = authId;
+  ui.pendingProfilePhoto = '';
+  try { window.sessionStorage.removeItem('memora-pending-profile-photo'); } catch (error) { console.warn('Pending profile photo could not be cleared:', error); }
+  DB.circles.forEach(circle => {
+    if (circle.members.includes(authId) && !circle.ownerId) circle.ownerId = authId;
+  });
+  suppressCloudSync = true;
+  try { saveDB(); } finally { suppressCloudSync = false; }
+}
+
+async function pullCloudData() {
+  if (!cloudReady()) return false;
+  if (cloudPullPromise) return cloudPullPromise;
+  cloudPullPromise = (async () => {
+    const tables = ['profiles', 'circles', 'circle_members', 'albums', 'photos', 'reactions', 'comments'];
+    const responses = await Promise.all(tables.map(table => supabaseClient.from(table).select('*')));
+    const failed = responses.find(response => response.error);
+    if (failed) throw failed.error;
+    const [profiles, circles, members, albums, photos, reactions, comments] = responses.map(response => response.data || []);
+
+    for (const row of profiles) {
+      const current = DB.users[row.id] || {};
+      const remotePhoto = row.avatar_url || '';
+      DB.users[row.id] = {
+        ...current,
+        id: row.id,
+        name: row.display_name || current.name || 'Member',
+        handle: row.handle || current.handle || 'member',
+        email: row.email || current.email || '',
+        phone: row.phone || current.phone || '',
+        color: row.color || current.color || '#3F3F46',
+        photo: remotePhoto || current.photo || '',
+        localPhoto: current.photo?.startsWith('data:') ? current.photo : current.localPhoto || '',
+        photoUrl: remotePhoto,
+        cloudId: row.id
+      };
+    }
+
+    const oldCircles = DB.circles;
+    const circleLocalIds = new Map();
+    const remoteCircles = circles.map(row => {
+      const localId = row.local_id || row.id;
+      const current = oldCircles.find(circle => circle.id === localId || circle.cloudId === row.id) || {};
+      circleLocalIds.set(row.id, localId);
+      return {
+        ...current,
+        id: localId,
+        cloudId: row.id,
+        position: row.position,
+        ownerId: row.created_by,
+        cloudSynced: true,
+        name: row.name,
+        emoji: row.emoji || '',
+        cover: row.cover_url || current.cover || '',
+        coverLocal: current.cover?.startsWith('data:') ? current.cover : current.coverLocal || '',
+        coverUrl: row.cover_url || '',
+        code: row.invite_code,
+        members: []
+      };
+    });
+    const circleByCloudId = new Map(remoteCircles.map(circle => [circle.cloudId, circle]));
+    for (const row of members) {
+      const circle = circleByCloudId.get(row.circle_id);
+      if (circle && !circle.members.includes(row.user_id)) circle.members.push(row.user_id);
+    }
+
+    const oldAlbums = DB.albums;
+    const albumLocalIds = new Map();
+    const remoteAlbums = albums.map(row => {
+      const localId = row.local_id || row.id;
+      albumLocalIds.set(row.id, localId);
+      const current = oldAlbums.find(album => album.id === localId || album.cloudId === row.id) || {};
+      return {
+        ...current,
+        id: localId,
+        cloudId: row.id,
+        cloudSynced: true,
+        circle: circleLocalIds.get(row.circle_id) || row.circle_id,
+        parent: row.parent_id ? (albumLocalIds.get(row.parent_id) || row.parent_id) : null,
+        name: row.name,
+        created: Date.parse(row.created_at) || Date.now()
+      };
+    });
+    remoteAlbums.forEach((album, index) => {
+      const row = albums.find(item => item.id === album.cloudId);
+      if (row?.parent_id) album.parent = albumLocalIds.get(row.parent_id) || row.parent_id;
+    });
+
+    const oldPosts = DB.posts;
+    const groupedPhotos = new Map();
+    photos.sort((a, b) => a.position - b.position).forEach(row => {
+      const group = groupedPhotos.get(row.post_id) || [];
+      group.push(row);
+      groupedPhotos.set(row.post_id, group);
+    });
+    const remotePosts = [...groupedPhotos.entries()].map(([postCloudId, items]) => {
+      const firstPhoto = items[0];
+      const localPostId = firstPhoto.local_post_id || postCloudId;
+      const current = oldPosts.find(post => post.id === localPostId || post.cloudId === postCloudId);
+      const imgs = items.map((row, index) => {
+        const oldMedia = current?.imgs?.[index];
+        return {
+          ...(oldMedia || {}),
+          cloudId: row.id,
+          url: row.media_url,
+          localUrl: oldMedia?.localUrl || (oldMedia?.url?.startsWith('data:') ? oldMedia.url : ''),
+          cloudPath: row.media_path || null,
+          type: row.media_type || 'image',
+          mime: row.mime_type || 'image/jpeg',
+          size: Number(row.size) || 0
+        };
+      });
+      return {
+        ...(current || {}),
+        id: localPostId,
+        cloudId: postCloudId,
+        cloudSynced: true,
+        circle: circleLocalIds.get(firstPhoto.circle_id) || firstPhoto.circle_id,
+        album: albumLocalIds.get(firstPhoto.album_id) || firstPhoto.album_id,
+        u: firstPhoto.user_id,
+        ts: Date.parse(firstPhoto.created_at) || Date.now(),
+        caption: firstPhoto.caption || '',
+        imgs,
+        likes: [],
+        reacts: {},
+        comments: []
+      };
+    });
+    const postByCloudId = new Map(remotePosts.map(post => [post.cloudId, post]));
+    reactions.forEach(row => {
+      const post = postByCloudId.get(row.post_id);
+      if (!post) return;
+      if (row.value === 'like' && !post.likes.includes(row.user_id)) post.likes.push(row.user_id);
+      else if (row.value !== 'like') post.reacts[row.user_id] = row.value;
+    });
+    comments.forEach(row => {
+      const post = postByCloudId.get(row.post_id);
+      if (!post) return;
+      post.comments.push({
+        id: row.local_id || row.id,
+        cloudId: row.id,
+        u: row.user_id,
+        text: row.content,
+        ts: Date.parse(row.created_at) || Date.now(),
+        likes: []
+      });
+    });
+    remotePosts.forEach(post => post.comments.sort((a, b) => a.ts - b.ts));
+    const unsyncedPosts = oldPosts.filter(post => !post.cloudSynced);
+
+    DB.circles = [...remoteCircles, ...oldCircles.filter(circle => !circle.cloudSynced)];
+    DB.albums = [...remoteAlbums, ...oldAlbums.filter(album => !album.cloudSynced)];
+    DB.posts = [...remotePosts, ...unsyncedPosts].sort((a, b) => b.ts - a.ts);
+    suppressCloudSync = true;
+    try { saveDB(); } finally { suppressCloudSync = false; }
+    return true;
+  })().finally(() => { cloudPullPromise = null; });
+  return cloudPullPromise;
+}
+
+function scheduleCloudPull() {
+  if (!cloudReady()) return;
+  clearTimeout(cloudPullTimer);
+  cloudPullTimer = setTimeout(async () => {
+    if (!cloudReady()) return;
+    try {
+      await pullCloudData();
+      if (!cloudReady()) return;
+      render();
+      setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
+    } catch (error) {
+      console.error('Realtime refresh failed:', error);
+      setCloudStatus('error', `Could not refresh shared content. ${cloudErrorMessage(error)}`);
+    }
+  }, 300);
+}
+
+async function subscribeCloudRealtime() {
+  if (!cloudReady()) return;
+  if (cloudChannel) {
+    await supabaseClient.removeChannel(cloudChannel);
+    cloudChannel = null;
+  }
+  const tables = ['profiles', 'circles', 'circle_members', 'albums', 'photos', 'reactions', 'comments'];
+  let channel = supabaseClient.channel(`memora-${cloudSession.user.id}`);
+  tables.forEach(table => {
+    channel = channel.on('postgres_changes', { event: '*', schema: 'public', table }, scheduleCloudPull);
+  });
+  cloudChannel = channel.subscribe(status => {
+    if (status === 'SUBSCRIBED') setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
+    else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+      console.error('Supabase Realtime subscription failed:', status);
+      setCloudStatus('error', 'Live updates are unavailable. Check your Supabase Realtime setup.');
+    }
+  });
+}
+
+async function joinCloudCircle(code) {
+  if (!cloudReady()) return false;
+  try {
+    const { data, error } = await supabaseClient.rpc('join_circle_by_invite', { p_invite_code: code });
+    if (error) throw error;
+    await pullCloudData();
+    const circle = DB.circles.find(item => item.cloudId === data || item.code === code);
+    if (!circle) throw new Error('You joined, but the circle could not be loaded yet.');
+    ui.pendingJoinCode = '';
+    ui.joiningCode = '';
+    ui.targetCircle = circle.id;
+    location.hash = `#/circle/${circle.id}`;
+    render();
+    toast(`Joined ${circle.name}.`);
+    return true;
+  } catch (error) {
+    console.error('Joining Supabase circle failed:', error);
+    ui.pendingJoinCode = '';
+    ui.joiningCode = '';
+    if (location.hash.includes('/join/')) location.hash = '#/';
+    toast(cloudErrorMessage(error));
+    return false;
+  }
+}
+
+async function activateCloudSession(session) {
+  if (!session?.user?.id) return;
+  if (cloudActivationPromise && cloudActiveUserId === session.user.id) return cloudActivationPromise;
+  if (cloudActiveUserId === session.user.id && cloudChannel) return;
+  cloudActiveUserId = session.user.id;
+  cloudActivationPromise = (async () => {
+    adoptAuthenticatedProfile(session);
+    setCloudStatus('syncing', 'Connecting your local profile to Supabase…');
+    const synced = await syncCloudNow();
+    const route = location.hash.replace(/^#\/?/, '').split('/');
+    const inviteCode = route[0] === 'join' ? decodeURIComponent(route[1] || '') : '';
+    if (inviteCode) await joinCloudCircle(inviteCode);
+    try {
+      await pullCloudData();
+      await subscribeCloudRealtime();
+      if ($('#overlays form[data-act="cloud-signin"]')) closeOv();
+      render();
+      if (!synced) setCloudStatus('error', 'Some changes remain on this device and will retry when online.');
+    } catch (error) {
+      console.error('Supabase initial sync failed:', error);
+      setCloudStatus('error', `Cloud data could not be loaded. ${cloudErrorMessage(error)}`);
+    }
+  })().finally(() => { cloudActivationPromise = null; });
+  return cloudActivationPromise;
+}
+
+async function initializeCloud() {
+  if (!supabaseClient) return;
+  cloudAuthListener = supabaseClient.auth.onAuthStateChange((event, session) => {
+    const previousUserId = cloudSession?.user?.id;
+    cloudSession = session;
+    Promise.resolve().then(async () => {
+      if (session) {
+        await activateCloudSession(session);
+      } else if (previousUserId) {
+        clearTimeout(cloudPullTimer);
+        clearTimeout(cloudSyncTimer);
+        if (cloudChannel) await supabaseClient.removeChannel(cloudChannel);
+        cloudChannel = null;
+        cloudActiveUserId = '';
+        if (DB.user === previousUserId) DB.user = null;
+        saveDB();
+        location.hash = ui.pendingJoinCode ? `#/join/${ui.pendingJoinCode}` : '#/';
+        ui.pendingJoinCode = '';
+        render();
+        setCloudStatus('offline', 'Signed out. This device copy remains available locally.');
+      }
+    }).catch(error => {
+      console.error(`Supabase auth event failed (${event}):`, error);
+      setCloudStatus('error', `Authentication setup failed. ${cloudErrorMessage(error)}`);
+    });
+  });
+  const { data, error } = await supabaseClient.auth.getSession();
+  if (error) {
+    console.error('Supabase session lookup failed:', error);
+    setCloudStatus('error', `Could not check your cloud session. ${cloudErrorMessage(error)}`);
+    return;
+  }
+  if (data.session) {
+    cloudSession = data.session;
+    await activateCloudSession(data.session);
+  }
+}
+
+async function startCloudAuth(name, email) {
+  if (!supabaseClient) {
+    setCloudStatus('error', cloudStatusMessage);
+    return toast('Cloud sign-in is unavailable. Continue offline or try again later.');
+  }
+  if (!navigator.onLine) return toast('Connect to the internet to request a sign-in link.');
+  if (!location.protocol.startsWith('http')) return toast('Secure cloud sign-in requires Memora to be opened from an HTTP or HTTPS address.');
+  const cleanName = String(name || '').trim().replace(/\s+/g, ' ');
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanName) return toast('Enter your name.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return toast('Enter a valid email address for secure sign-in.');
+  try {
+    const redirectTo = location.href.split('?')[0];
+    const { error } = await supabaseClient.auth.signInWithOtp({
+      email: cleanEmail,
+      options: { emailRedirectTo: redirectTo, data: { display_name: cleanName } }
+    });
+    if (error) throw error;
+    ui.authSentEmail = cleanEmail;
+    toast(`Sign-in link sent to ${cleanEmail}.`);
+    if ($('#overlays .sheet')) openCloudSignInSheet(cleanEmail, cleanName);
+    else render();
+  } catch (error) {
+    console.error('Supabase email sign-in failed:', error);
+    toast(`Could not send sign-in link. ${cloudErrorMessage(error)}`);
+  }
+}
+
+function openCloudSignInSheet(email = '', name = '') {
+  openSheet(`
+    <h2>Sign in to sync</h2>
+    <p class="sm muted" style="margin:8px 0 14px">We’ll email you a secure sign-in link. Your local circles will be kept.</p>
+    <form data-act="cloud-signin">
+      <label class="lbl" for="cloud-name">Your name</label>
+      <input class="in" id="cloud-name" name="name" maxlength="60" value="${esc(name || (me() ? userOf(me()).name : ''))}" required>
+      <label class="lbl" for="cloud-email">Email address</label>
+      <input class="in" id="cloud-email" name="email" type="email" autocomplete="email" value="${esc(email || (me() ? userOf(me()).email : ''))}" required>
+      <button class="btn pri block" type="submit">Email me a sign-in link</button>
+    </form>
+    ${ui.authSentEmail ? `<p class="sm muted auth-cloud-note">A sign-in link was sent to ${esc(ui.authSentEmail)}. Open it on this device to finish connecting.</p>` : ''}
+    ${cloudStatusHTML()}`);
 }
 
 const ui = {
@@ -154,8 +935,17 @@ const ui = {
   viewerReturn: null,
   pendingProfilePhoto: '',
   cropper: null,
-  coverCircleId: ''
+  coverCircleId: '',
+  authSentEmail: '',
+  pendingJoinCode: '',
+  joiningCode: '',
+  publishing: false
 };
+try {
+  ui.pendingProfilePhoto = window.sessionStorage.getItem('memora-pending-profile-photo') || '';
+} catch (error) {
+  console.warn('Pending profile photo could not be restored:', error);
+}
 let storyTimer = null;
 const STORY_DURATION = 4800;
 const STORY_IMAGE_LIMIT = 5;
@@ -188,8 +978,9 @@ const photosOf = (cid, aids = null) => DB.posts
 const av = (uid, size = 32) => {
   const u = userOf(uid);
   const ini = u.name.split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
-  const content = u.photo
-    ? `<img class="av-photo" src="${esc(u.photo)}" alt="" onerror="avatarErr(this)">`
+  const photoSrc = u.photoUrl || u.photo || '';
+  const content = photoSrc
+    ? `<img class="av-photo" src="${esc(photoSrc)}"${u.localPhoto ? ` data-local-src="${esc(u.localPhoto)}"` : ''} alt="" onerror="avatarErr(this)">`
     : esc(ini);
   return `<span class="av" data-initials="${esc(ini)}" style="--s:${size}px;background:${esc(u.color)}">${content}</span>`;
 };
@@ -202,12 +993,20 @@ const mediaExtension = media => {
 };
 const mediaHTML = (media, { viewer = false, loading = 'lazy', className = '' } = {}) => {
   const src = esc(media?.url || '');
+  const localSrc = media?.localUrl ? ` data-local-src="${esc(media.localUrl)}"` : '';
   const classes = className ? ` class="${esc(className)}"` : '';
   return isVideo(media)
-    ? `<video${classes} src="${src}" poster="${PH}" ${viewer ? 'controls' : 'muted'} playsinline preload="metadata" onerror="mediaErr(this)"></video>`
-    : `<img${classes} src="${src}" loading="${loading}" onerror="imgErr(this)">`;
+    ? `<video${classes} src="${src}"${localSrc} poster="${PH}" ${viewer ? 'controls' : 'muted'} playsinline preload="metadata" onerror="mediaErr(this)"></video>`
+    : `<img${classes} src="${src}"${localSrc} loading="${loading}" onerror="imgErr(this)">`;
 };
 const videoMark = media => isVideo(media) ? `<span class="play-badge">${I('play', 16)}</span>` : '';
+const circleCoverHTML = circle => {
+  const source = circle.coverUrl || circle.cover || '';
+  const local = circle.coverLocal || (circle.cover?.startsWith('data:') && source !== circle.cover ? circle.cover : '');
+  return source
+    ? `<img src="${esc(source)}"${local ? ` data-local-src="${esc(local)}"` : ''} onerror="imgErr(this)">`
+    : '';
+};
 
 const stack = (uids, size = 24, max = 3) => {
   const shown = uids.slice(0, max);
@@ -245,11 +1044,14 @@ function authView() {
         <form data-act="login-form">
           <label class="lbl" for="auth-name">Your name</label>
           <input class="in" id="auth-name" name="name" autocomplete="name" maxlength="60" placeholder="Name" required>
-          <label class="lbl" for="auth-identifier">Email or phone <span class="muted">(optional)</span></label>
-          <input class="in" id="auth-identifier" name="identifier" autocomplete="username" placeholder="Email address or phone number">
-          <button class="btn pri lg block" type="submit">Create your profile</button>
+          <label class="lbl" for="auth-identifier">Email for secure sign-in</label>
+          <input class="in" id="auth-identifier" name="identifier" type="email" autocomplete="email" placeholder="Email address">
+          <button class="btn pri lg block" type="submit">Email me a sign-in link</button>
         </form>
-        <p class="sm muted auth-note">Your profile is saved on this device. Email and phone numbers are not verified.</p>
+        ${ui.authSentEmail ? `<p class="sm muted auth-cloud-note">A sign-in link was sent to ${esc(ui.authSentEmail)}. Open it on this device to continue.</p>` : ''}
+        <button class="btn ghost block" data-act="continue-offline" style="margin-top:8px">Continue offline on this device</button>
+        ${cloudStatusHTML()}
+        <p class="sm muted auth-note">Cloud sync uses a verified email link. Offline profiles stay on this device.</p>
       </div>
     </div>`;
 }
@@ -263,7 +1065,7 @@ function homeView() {
     return `
       <a class="cc" href="#/circle/${c.id}">
         <div class="cv">
-          ${c.cover ? `<img src="${esc(c.cover)}" onerror="imgErr(this)">` : ''}
+          ${circleCoverHTML(c)}
           ${c.emoji ? `<div class="em">${esc(c.emoji)}</div>` : ''}
         </div>
         <div class="cb">
@@ -412,7 +1214,7 @@ function circleView(cid) {
        <button class="ib" data-act="circle-menu" data-cid="${cid}" aria-label="More">${I('dots', 20)}</button>`
     )}
     <div class="hero">
-      ${c.cover ? `<img src="${esc(c.cover)}" onerror="imgErr(this)">` : ''}
+      ${circleCoverHTML(c)}
       <h1>${c.emoji ? `${esc(c.emoji)} ` : ''}${esc(c.name)}</h1>
       <div class="hr">
         <div class="stack">${stack(c.members, 26, 4)}</div>
@@ -559,6 +1361,80 @@ function stagingAlbumContext() {
   return { circle, album };
 }
 
+let mediaCacheDatabase = null;
+function openMediaCache() {
+  if (mediaCacheDatabase) return mediaCacheDatabase;
+  if (!window.indexedDB) return Promise.reject(new Error('Local media cache is unavailable in this browser.'));
+  mediaCacheDatabase = new Promise((resolve, reject) => {
+    const request = indexedDB.open('memora-media-cache', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('media')) request.result.createObjectStore('media', { keyPath: 'key' });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Could not open the local media cache.'));
+    request.onblocked = () => reject(new Error('The local media cache is blocked by another tab.'));
+  });
+  return mediaCacheDatabase;
+}
+
+async function cacheLocalMedia(blob, key = uid()) {
+  const database = await openMediaCache();
+  await new Promise((resolve, reject) => {
+    const transaction = database.transaction('media', 'readwrite');
+    transaction.objectStore('media').put({ key, blob });
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Could not save media for offline use.'));
+    transaction.onabort = () => reject(transaction.error || new Error('Local media cache write was cancelled.'));
+  });
+  return key;
+}
+
+async function readCachedMedia(key) {
+  if (!key) return null;
+  const database = await openMediaCache();
+  return new Promise((resolve, reject) => {
+    const request = database.transaction('media', 'readonly').objectStore('media').get(key);
+    request.onsuccess = () => resolve(request.result?.blob || null);
+    request.onerror = () => reject(request.error || new Error('Could not read the local media cache.'));
+  });
+}
+
+async function deleteCachedMedia(key) {
+  if (!key || !window.indexedDB) return;
+  const database = await openMediaCache();
+  await new Promise((resolve, reject) => {
+    const transaction = database.transaction('media', 'readwrite');
+    transaction.objectStore('media').delete(key);
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error || new Error('Could not remove cached media.'));
+    transaction.onabort = () => reject(transaction.error || new Error('Local media cache removal was cancelled.'));
+  });
+}
+
+async function restoreCachedMedia() {
+  let restored = false;
+  for (const post of DB.posts) {
+    for (const media of post.imgs) {
+      if (!media.localMediaKey) continue;
+      try {
+        const blob = await readCachedMedia(media.localMediaKey);
+        if (!blob) continue;
+        const localUrl = URL.createObjectURL(blob);
+        media.localUrl = localUrl;
+        if (!media.url || media.url.startsWith('blob:')) media.url = localUrl;
+        restored = true;
+      } catch (error) {
+        console.error('Restoring an offline media item failed:', error);
+      }
+    }
+  }
+  if (restored) {
+    suppressCloudSync = true;
+    try { saveDB(); } finally { suppressCloudSync = false; }
+    render();
+  }
+}
+
 function openStaging() {
   if (!ui.staging.length) return closeOv();
   const circles = DB.circles.filter(circle => circle.members.includes(me()));
@@ -641,7 +1517,7 @@ function openStaging() {
     </div>`).join('');
 
   openFull(`
-    ${bar(`<button class="ib" data-act="close-ov">${I('close', 22)}</button>`, `Post (${ui.staging.length})`, `<button class="btn pri sm" data-act="publish-post">Post</button>`)}
+    ${bar(`<button class="ib" data-act="close-ov">${I('close', 22)}</button>`, `Post (${ui.staging.length})`, `<button class="btn pri sm" data-act="publish-post" ${ui.publishing ? 'disabled' : ''}>${ui.publishing ? 'Uploading…' : 'Post'}</button>`)}
     <div class="stg-body">
       <div class="stg stg-prev">
         <div class="stg-track">
@@ -904,6 +1780,8 @@ function settingsSheet() {
   openSheet(`
     <div class="prof">${av(me(), 52)}<div><h2>${esc(current.name)}</h2><small>@${esc(current.handle)}</small></div></div>
     <button class="btn ghost block" data-act="open-profile" style="margin-bottom:10px">Account &amp; profile details</button>
+    ${cloudStatusHTML()}
+    ${cloudReady() ? `<p class="sm muted" style="margin:0 0 10px">Connected as ${esc(cloudSession.user.email || 'your Supabase account')}.</p>` : (supabaseClient ? '<button class="btn ghost block" data-act="connect-cloud" style="margin-bottom:10px">Sign in to sync across devices</button>' : '')}
     <div class="row"><div class="grow"><b>Dark appearance</b><small>Use a darker interface</small></div><button class="sw ${DB.theme === 'dark' ? 'on' : ''}" data-act="toggle-theme" aria-label="Toggle theme"><i></i></button></div>
     <form data-act="save-pin">
       <label class="lbl" for="pin-new">4-Digit PIN Lock</label>
@@ -977,21 +1855,36 @@ function render() {
   try {
     applyTheme();
     const route = location.hash.replace(/^#\/?/, '').split('/');
+    if (route[0] === 'join' && route[1]) ui.pendingJoinCode = decodeURIComponent(route[1]);
     let markup;
     if (!me()) {
       markup = authView();
     } else if (ui.locked && DB.pin) {
       markup = pinView();
     } else if (route[0] === 'join' && route[1]) {
-      const circle = DB.circles.find(c => c.code === decodeURIComponent(route[1]));
-      if (circle) {
-        if (!circle.members.includes(me())) circle.members.push(me());
-        saveDB();
+      const code = decodeURIComponent(route[1]);
+      const circle = DB.circles.find(c => c.code === code);
+      if (cloudReady()) {
+        if (ui.joiningCode !== code) {
+          ui.joiningCode = code;
+          joinCloudCircle(code).finally(() => { ui.joiningCode = ''; });
+        }
+        markup = homeView();
+      } else if (circle && circle.cloudId && supabaseClient) {
+        markup = homeView();
+        toast('Sign in with the circle invite link to join this shared space.');
+      } else if (circle) {
+        if (!circle.members.includes(me())) {
+          circle.members.push(me());
+          saveDB();
+        }
+        ui.pendingJoinCode = '';
         location.hash = `#/circle/${circle.id}`;
         return;
+      } else {
+        markup = homeView();
+        toast('Sign in with Supabase to join this shared circle.');
       }
-      markup = homeView();
-      toast('That invite link is invalid or expired.');
     } else if (route[0] === 'circle' && route[1] && route[2] === 'album' && route[3]) {
       markup = albumView(route[1], route[3]);
     } else if (route[0] === 'circle' && route[1]) {
@@ -1040,8 +1933,8 @@ function profileSheet() {
       <label class="lbl" for="profile-name">Username / display name</label>
       <input class="in" id="profile-name" name="name" autocomplete="name" maxlength="60" value="${esc(current.name)}" required>
       <label class="lbl" for="profile-identifier">Email or phone <span class="muted">(optional)</span></label>
-      <input class="in" id="profile-identifier" name="identifier" autocomplete="username" value="${esc(identifier)}">
-      <p class="sm muted profile-note">This standalone version stores these details on this device and does not verify identity.</p>
+        <input class="in" id="profile-identifier" name="identifier" autocomplete="username" value="${esc(identifier)}" ${cloudReady() ? 'readonly aria-readonly="true"' : ''}>
+      <p class="sm muted profile-note">${cloudReady() ? 'Your name and profile photo sync to your Supabase account. Email sign-in is managed securely by Supabase.' : 'These profile details are stored on this device until you connect a Supabase account.'}</p>
       <button class="btn pri block" type="submit">Save profile</button>
     </form>`);
 }
@@ -1083,8 +1976,10 @@ function login(name, identifierValue) {
   }
   if (ui.pendingProfilePhoto) account.photo = ui.pendingProfilePhoto;
   ui.pendingProfilePhoto = '';
+  try { window.sessionStorage.removeItem('memora-pending-profile-photo'); } catch (error) { console.warn('Pending profile photo could not be cleared:', error); }
   saveDB();
-  location.hash = '#/';
+  location.hash = ui.pendingJoinCode ? `#/join/${ui.pendingJoinCode}` : '#/';
+  ui.pendingJoinCode = '';
   render();
 }
 
@@ -1298,10 +2193,17 @@ function saveProfileCrop() {
       const account = DB.users[me()];
       if (!account) return toast('Your profile is unavailable. Sign in again and retry.');
       const previousPhoto = account.photo;
+      const previousPhotoUrl = account.photoUrl;
+      const previousLocalPhoto = account.localPhoto;
       account.photo = photo;
+      account.localPhoto = photo;
+      delete account.photoUrl;
       if (!saveDB()) {
         if (previousPhoto) account.photo = previousPhoto;
         else delete account.photo;
+        if (previousPhotoUrl) account.photoUrl = previousPhotoUrl;
+        if (previousLocalPhoto) account.localPhoto = previousLocalPhoto;
+        else delete account.localPhoto;
         return;
       }
       closeOv();
@@ -1309,6 +2211,7 @@ function saveProfileCrop() {
       profileSheet();
     } else {
       ui.pendingProfilePhoto = photo;
+      try { window.sessionStorage.setItem('memora-pending-profile-photo', photo); } catch (error) { console.warn('Pending profile photo could not be saved:', error); }
       closeOv();
       render();
     }
@@ -1328,9 +2231,22 @@ async function stageFiles(fileList) {
   if (files.length < fileList.length) toast('Unsupported files were skipped. Choose photos or videos.');
   try {
     for (const file of files) {
-      const url = window.URL && URL.createObjectURL ? URL.createObjectURL(file) : await readAsDataURL(file);
+      let localMediaKey = '';
+      try {
+        localMediaKey = await cacheLocalMedia(file);
+      } catch (error) {
+        console.warn('Persistent offline media cache unavailable:', error);
+        if (!cloudReady() && file.size > 700000) {
+          toast('This large file needs cloud sign-in or browser offline storage before it can be staged.');
+          continue;
+        }
+      }
+      const url = window.URL && URL.createObjectURL
+        ? URL.createObjectURL(file)
+        : await readAsDataURL(file);
       ui.staging.push({
         file,
+        localMediaKey,
         url,
         type: file.type && file.type.startsWith('video/') ? 'video' : 'image',
         mime: file.type || 'image/jpeg',
@@ -1350,6 +2266,7 @@ function revokeStage(item) {
 }
 
 async function publishPost() {
+  if (ui.publishing) return;
   if (!ui.staging.length) return toast('Add at least one photo or video first.');
   const context = stagingAlbumContext();
   const circleIds = context ? [context.circle.id] : [...new Set(ui.selectedCircles)];
@@ -1358,9 +2275,21 @@ async function publishPost() {
     return toast('Choose at least one circle you belong to.');
   }
 
+  ui.publishing = true;
+  const publishButton = $('#overlays [data-act="publish-post"]');
+  if (publishButton) {
+    publishButton.disabled = true;
+    publishButton.textContent = cloudReady() ? 'Uploading…' : 'Posting…';
+  }
   try {
     const imgs = await Promise.all(ui.staging.map(async item => ({
-      url: item.file ? await readAsDataURL(item.file) : item.url,
+      url: item.file && item.localMediaKey && window.URL?.createObjectURL
+        ? URL.createObjectURL(item.file)
+        : item.file && cloudReady() && window.URL?.createObjectURL ? URL.createObjectURL(item.file)
+          : item.file && cloudReady() ? item.url
+          : item.file ? await readAsDataURL(item.file) : item.url,
+      localMediaKey: item.localMediaKey || '',
+      ...(item.file && !item.localMediaKey && cloudReady() ? { pendingFile: item.file } : {}),
       type: item.type || 'image',
       mime: item.mime || item.file?.type || 'image/jpeg',
       size: item.size || 0
@@ -1386,7 +2315,8 @@ async function publishPost() {
       };
     });
     DB.posts.unshift(...posts);
-    if (!saveDB()) {
+    const cloudSynced = cloudReady() ? await syncCloudNow() : false;
+    if (!cloudSynced && !saveDB()) {
       const postIds = new Set(posts.map(post => post.id));
       const albumIds = new Set(createdAlbums.map(album => album.id));
       DB.posts = DB.posts.filter(post => !postIds.has(post.id));
@@ -1400,10 +2330,14 @@ async function publishPost() {
     ui.targetCircle = circles[0].id;
     location.hash = `#/circle/${circles[0].id}`;
     render();
-    toast(posts.length > 1 ? `Posted to ${posts.length} circles.` : 'Post published.');
+    toast(cloudSynced
+      ? (posts.length > 1 ? `Posted and synced to ${posts.length} circles.` : 'Post published and synced.')
+      : (posts.length > 1 ? `Posted locally to ${posts.length} circles. Cloud sync will retry when available.` : 'Post saved locally. Cloud sync will retry when available.'));
   } catch (error) {
     console.error('Publishing media failed:', error);
-    toast('Could not prepare your media. Please try again.');
+    toast(`Could not prepare your media. ${cloudErrorMessage(error)}`);
+  } finally {
+    ui.publishing = false;
   }
 }
 
@@ -1464,22 +2398,32 @@ function openPostMenu(pid) {
     ${canDelete ? `<button class="btn danger block" data-act="delete-post" data-pid="${esc(pid)}">Delete this post</button>` : '<p class="sm muted" style="margin-top:10px">Only the person who posted this can delete it.</p>'}`);
 }
 
-function deletePostMedia(pid, index) {
+async function deletePostMedia(pid, index) {
   const post = DB.posts.find(item => item.id === pid);
   if (!post || !Number.isInteger(index) || index < 0 || index >= post.imgs.length) return;
   if (post.u !== me()) return toast('You can only delete media from your own posts.');
   const media = post.imgs[index];
   const label = isVideo(media) ? 'video' : 'photo';
   if (!window.confirm(`Delete ${label} ${index + 1} from this post?`)) return;
+  const removePost = post.imgs.length === 1;
+  if (cloudReady()) {
+    if (removePost) await deleteCloudPost(post);
+    else await deleteCloudMedia(media);
+  } else if (removePost) {
+    queueCloudDelete('post', post.cloudId, post.imgs.map(item => item.cloudPath));
+  } else {
+    queueCloudDelete('media', media.cloudId, [media.cloudPath]);
+  }
   const postIndex = DB.posts.indexOf(post);
   post.imgs.splice(index, 1);
-  const removePost = post.imgs.length === 0;
+  if (post.imgs.length) post.cloudSynced = false;
   if (removePost) DB.posts.splice(postIndex, 1);
   if (!saveDB()) {
     if (removePost) DB.posts.splice(postIndex, 0, post);
     else post.imgs.splice(index, 0, media);
     return;
   }
+  deleteCachedMedia(media.localMediaKey).catch(error => console.error('Removing deleted media from offline cache failed:', error));
   closeOv();
   render();
   toast(removePost ? 'Post deleted because it had no media left.' : `${label[0].toUpperCase()}${label.slice(1)} deleted.`);
@@ -1494,7 +2438,7 @@ function openCircleMenu(cid) {
     <button class="btn ghost block" data-act="open-invite" data-cid="${esc(cid)}">Invite members</button>
     <button class="btn ghost block" data-act="change-circle-cover" data-cid="${esc(cid)}" style="margin-top:8px">Change background image</button>
     <button class="btn ghost block" data-act="rename-circle" data-cid="${esc(cid)}" style="margin-top:8px">Rename circle</button>
-    <button class="btn danger block" data-act="delete-circle" data-cid="${esc(cid)}" style="margin-top:8px">Delete circle</button>`);
+    ${!circle.ownerId || circle.ownerId === me() ? `<button class="btn danger block" data-act="delete-circle" data-cid="${esc(cid)}" style="margin-top:8px">Delete circle</button>` : '<p class="sm muted" style="margin-top:10px">Only the circle creator can delete this circle.</p>'}`);
 }
 
 function openAlbumMenu(aid) {
@@ -1663,7 +2607,7 @@ function copyInviteLink() {
   } else copyFallback();
 }
 
-function handleClick(event) {
+async function handleClick(event) {
   const control = event.target.closest('[data-act]');
   if (!control) return;
   const { act, pid, cid, aid, idx, digit } = control.dataset;
@@ -1678,6 +2622,12 @@ function handleClick(event) {
       case 'open-settings': settingsSheet(); break;
       case 'install-app': installApp(); break;
       case 'open-profile': profileSheet(); break;
+      case 'connect-cloud': openCloudSignInSheet(); break;
+      case 'continue-offline': {
+        const form = control.closest('.auth-card')?.querySelector('form[data-act="login-form"]');
+        if (form) login(getFormValue(form, 'name'), getFormValue(form, 'identifier'));
+        break;
+      }
       case 'choose-profile-photo': openPicker('fi-avatar'); break;
       case 'take-profile-photo': openPicker('fi-avatar-camera'); break;
       case 'reset-profile-crop': resetProfileCrop(); break;
@@ -1686,9 +2636,21 @@ function handleClick(event) {
       case 'remove-profile-photo': {
         const account = userOf(me());
         delete account.photo;
+        delete account.photoUrl;
+        delete account.localPhoto;
         saveDB(); render(); profileSheet(); break;
       }
       case 'logout':
+        if (cloudReady()) {
+          cloudSession = null;
+          if (cloudChannel) supabaseClient.removeChannel(cloudChannel).catch(error => console.error('Realtime disconnect failed:', error));
+          cloudChannel = null;
+          cloudActiveUserId = '';
+          supabaseClient.auth.signOut().catch(error => {
+            console.error('Supabase sign-out failed:', error);
+            toast(`Could not sign out of Supabase. ${cloudErrorMessage(error)}`);
+          });
+        }
         DB.user = null; saveDB(); closeOv(); location.hash = '#/'; render(); break;
       case 'open-create-circle': createCircleSheet(); break;
       case 'choose-cover': openPicker('fi-cover'); break;
@@ -1716,6 +2678,14 @@ function handleClick(event) {
       case 'delete-circle': {
         const circle = circleOf(cid);
         if (circle && window.confirm(`Delete "${circle.name}" and its albums and posts?`)) {
+          if (cloudReady()) await deleteCloudCircle(circle);
+          else {
+            const albumIds = new Set(DB.albums.filter(a => a.circle === cid).map(a => a.cloudId).filter(Boolean));
+            const paths = DB.posts.filter(post => albumIds.has(albumOf(post.album)?.cloudId))
+              .flatMap(post => post.imgs.map(image => image.cloudPath).filter(Boolean));
+            if (circle.ownerId && circle.cloudId) paths.push(`${circle.ownerId}/circles/${circle.cloudId}/cover.jpg`);
+            queueCloudDelete('circle', circle.cloudId, paths);
+          }
           DB.circles = DB.circles.filter(c => c.id !== cid);
           const ids = DB.albums.filter(a => a.circle === cid).map(a => a.id);
           DB.albums = DB.albums.filter(a => a.circle !== cid);
@@ -1728,6 +2698,14 @@ function handleClick(event) {
         const album = albumOf(aid);
         if (album && window.confirm(`Delete "${album.name}" and its sub-albums?`)) {
           const ids = descIds(aid);
+          const descendants = DB.albums.filter(item => ids.includes(item.id));
+          if (cloudReady()) await deleteCloudAlbum(album, descendants);
+          else {
+            const cloudAlbumIds = new Set(descendants.map(item => item.cloudId).filter(Boolean));
+            const paths = DB.posts.filter(post => cloudAlbumIds.has(albumOf(post.album)?.cloudId))
+              .flatMap(post => post.imgs.map(image => image.cloudPath).filter(Boolean));
+            queueCloudDelete('album', album.cloudId, paths);
+          }
           DB.albums = DB.albums.filter(a => !ids.includes(a.id));
           DB.posts = DB.posts.filter(p => !ids.includes(p.album));
           saveDB(); closeOv(); location.hash = `#/circle/${album.circle}`; render();
@@ -1742,11 +2720,13 @@ function handleClick(event) {
           break;
         }
         if (window.confirm('Delete this post?')) {
+          if (cloudReady()) await deleteCloudPost(post);
+          else queueCloudDelete('post', post.cloudId, post.imgs.map(image => image.cloudPath));
           DB.posts = DB.posts.filter(item => item.id !== pid); saveDB(); closeOv(); render();
         }
         break;
       }
-      case 'delete-media': deletePostMedia(pid, Number(idx)); break;
+      case 'delete-media': await deletePostMedia(pid, Number(idx)); break;
       case 'set-tab': ui.tab = control.dataset.tab === 'feed' ? 'feed' : 'albums'; render(); break;
       case 'fab': openFabSheet(); break;
       case 'pick-camera': closeOv(); openPicker('fi-camera'); break;
@@ -1755,6 +2735,7 @@ function handleClick(event) {
       case 'publish-post': publishPost(); break;
       case 'rm-stage': {
         const item = ui.staging.splice(Number(idx), 1)[0]; revokeStage(item);
+        deleteCachedMedia(item?.localMediaKey).catch(error => console.error('Removing staged media from offline cache failed:', error));
         openStaging(); break;
       }
       case 'open-viewer': openViewer(pid, Number(idx), control.dataset.albumSwipe === 'true'); break;
@@ -1826,7 +2807,7 @@ function handleClick(event) {
     }
   } catch (error) {
     console.error(`Memora action failed (${act}):`, error);
-    toast('That action could not be completed. Please try again.');
+    toast(`That action could not be completed. ${cloudErrorMessage(error)}`);
   }
 }
 
@@ -1837,15 +2818,17 @@ async function handleSubmit(event) {
   const { act, cid, parent, kind, id } = form.dataset;
   try {
     if (act === 'login-form') {
-      login(getFormValue(form, 'name'), getFormValue(form, 'identifier'));
+      await startCloudAuth(getFormValue(form, 'name'), getFormValue(form, 'identifier'));
+    } else if (act === 'cloud-signin') {
+      await startCloudAuth(getFormValue(form, 'name'), getFormValue(form, 'email'));
     } else if (act === 'create-circle') {
       const name = getFormValue(form, 'name').replace(/\s+/g, ' ').trim();
       if (!name) return toast('Enter a circle name.');
       const circleId = uid();
-      const circle = { id: circleId, name, emoji: '', cover: ui.coverData || '', members: [me()], code: `MEMORA-${slug(name).toUpperCase()}-${uid().toUpperCase()}` };
+      const circle = { id: circleId, name, emoji: '', cover: ui.coverData || '', members: [me()], ownerId: me(), code: `MEMORA-${slug(name).toUpperCase()}-${uid().toUpperCase()}` };
       DB.circles.push(circle);
       const albumId = uid();
-      DB.albums.push({ id: albumId, circle: circleId, parent: null, name: 'Memories', created: Date.now() });
+      DB.albums.push({ id: albumId, circle: circleId, parent: null, name: 'Memories', created: Date.now(), createdBy: me() });
       saveDB(); closeOv(); ui.tab = 'albums'; location.hash = `#/circle/${circleId}`; render();
     } else if (act === 'create-album') {
       const circle = circleOf(cid);
@@ -1854,7 +2837,7 @@ async function handleSubmit(event) {
       if (!name) return toast('Enter an album name.');
       const parentAlbum = parent ? albumOf(parent) : null;
       if (parent && (!parentAlbum || parentAlbum.circle !== cid)) return toast('That parent album is unavailable.');
-      const album = { id: uid(), circle: cid, parent: parent || null, name, created: Date.now() };
+      const album = { id: uid(), circle: cid, parent: parent || null, name, created: Date.now(), createdBy: me() };
       DB.albums.push(album);
       saveDB();
       closeOv();
@@ -1942,6 +2925,8 @@ function handleChange(event) {
       }
       const previousCover = circle.cover;
       circle.cover = data;
+      circle.coverUrl = '';
+      circle.coverLocal = '';
       ui.coverCircleId = '';
       if (!saveDB()) {
         circle.cover = previousCover;
@@ -1999,5 +2984,16 @@ window.addEventListener('appinstalled', () => {
   deferredInstallPrompt = null;
   if ($('#overlays [data-act="logout"]')) settingsSheet();
 });
+window.addEventListener('online', () => {
+  if (cloudReady()) syncCloudNow();
+});
 registerServiceWorker();
 render();
+restoreCachedMedia().catch(error => {
+  console.error('Offline media restoration failed:', error);
+  setCloudStatus('error', `Some locally cached media could not be restored. ${cloudErrorMessage(error)}`);
+});
+initializeCloud().catch(error => {
+  console.error('Supabase initialization failed:', error);
+  setCloudStatus('error', `Cloud sync is unavailable. ${cloudErrorMessage(error)}`);
+});
