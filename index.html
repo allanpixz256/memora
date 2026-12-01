@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FFFFFF" id="themeColor">
+<title>memora — private shared memories</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,600;1,700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app"><main id="view"></main></div>
+<div id="overlays"></div>
+<div id="toast"></div>
+<input type="file" id="fi-camera" accept="image/*" capture="environment" hidden>
+<input type="file" id="fi-gallery" accept="image/*,video/*" multiple hidden>
+<input type="file" id="fi-video" accept="video/*" capture="environment" hidden>
+<input type="file" id="fi-cover" accept="image/*" hidden>
+<input type="file" id="fi-profile" accept="image/*" hidden>
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
