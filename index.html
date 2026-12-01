@@ -3,8 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#FFFFFF" id="themeColor">
+<meta name="theme-color" content="#0A0A0A" id="themeColor">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="memora">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>memora — private shared memories</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="apple-touch-icon" href="./icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@1,600;1,700&display=swap" rel="stylesheet">
@@ -14,11 +20,12 @@
 <div id="app"><main id="view"></main></div>
 <div id="overlays"></div>
 <div id="toast"></div>
-<input type="file" id="fi-camera" accept="image/*" capture="environment" hidden>
+<input type="file" id="fi-camera" accept="image/*,video/*" capture="environment" hidden>
 <input type="file" id="fi-gallery" accept="image/*,video/*" multiple hidden>
 <input type="file" id="fi-video" accept="video/*" capture="environment" hidden>
+<input type="file" id="fi-avatar" accept="image/*" hidden>
+<input type="file" id="fi-avatar-camera" accept="image/*" capture="environment" hidden>
 <input type="file" id="fi-cover" accept="image/*" hidden>
-<input type="file" id="fi-profile" accept="image/*" hidden>
 <script async src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 <script async src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="app.js"></script>

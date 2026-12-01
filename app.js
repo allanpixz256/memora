@@ -153,6 +153,7 @@ const ui = {
   viewer: null,
   viewerReturn: null,
   pendingProfilePhoto: '',
+  cropper: null,
   coverCircleId: ''
 };
 let storyTimer = null;
@@ -161,6 +162,7 @@ const STORY_IMAGE_LIMIT = 5;
 const STORY_MIN_IMAGES = 10;
 const STORY_DELAY = 24 * 60 * 60 * 1000;
 const STORY_WINDOW = 24 * 60 * 60 * 1000;
+let deferredInstallPrompt = null;
 
 if (DB.pin) ui.locked = true;
 
@@ -505,6 +507,7 @@ function openFull(html, cls = '') {
 }
 
 function closeOv() {
+  cleanupProfileCropper();
   clearTimeout(storyTimer);
   storyTimer = null;
   $('#overlays').innerHTML = '';
@@ -533,15 +536,8 @@ function openFabSheet() {
     <button class="opt" data-act="pick-camera">
       <div class="oi">${I('camera', 24)}</div>
       <div class="grow">
-        <b>Take Photo</b>
-        <small>Capture a photo for this album</small>
-      </div>
-    </button>
-    <button class="opt" data-act="pick-video">
-      <div class="oi">${I('play', 24)}</div>
-      <div class="grow">
-        <b>Record Video</b>
-        <small>Capture a video for this album</small>
+        <b>Take Photo / Video</b>
+        <small>Use your phone's camera</small>
       </div>
     </button>
     <button class="opt" data-act="pick-gallery">
@@ -918,9 +914,37 @@ function settingsSheet() {
       <div class="grow"><b>Biometric Unlock</b><small>Unavailable in this standalone app</small></div>
       <button class="sw" disabled aria-label="Biometric unlock unavailable" title="Biometric unlock requires device authenticator setup"><i></i></button>
     </div>
+    ${deferredInstallPrompt ? `<button class="btn ghost block" data-act="install-app" style="margin-top:10px">${I('download', 18)} Install Memora App</button>` : ''}
     ${DB.pin ? '<button class="btn ghost block" data-act="clear-pin" style="margin-top:8px">Remove PIN</button>' : ''}
     <button class="btn ghost block" data-act="lock-now" ${DB.pin ? '' : 'disabled'} style="margin-top:8px">Lock <span class="wordmark">memora</span></button>
     <button class="btn danger block" data-act="logout" style="margin-top:8px">Sign out</button>`);
+}
+
+async function installApp() {
+  if (!deferredInstallPrompt) return;
+  const prompt = deferredInstallPrompt;
+  try {
+    await prompt.prompt();
+    const choice = await prompt.userChoice;
+    toast(choice.outcome === 'accepted' ? 'Memora is installing.' : 'Installation cancelled.');
+  } catch (error) {
+    console.error('Memora installation prompt failed:', error);
+    toast('Could not start installation. Try your browser menu.');
+  } finally {
+    deferredInstallPrompt = null;
+    if ($('#overlays [data-act="logout"]')) settingsSheet();
+  }
+}
+
+function registerServiceWorker() {
+  if (!location.protocol.startsWith('http') || !('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(error => {
+      console.error('Memora service worker registration failed:', error);
+    });
+  } catch (error) {
+    console.error('Memora service worker registration failed:', error);
+  }
 }
 
 function openStory(cid, aid, slideIndex = 0) {
@@ -1007,7 +1031,10 @@ function profileSheet() {
   const identifier = current.email || current.phone || '';
   openSheet(`
     <div class="prof">${av(me(), 52)}<div><h2>Account details</h2><small>Edit your profile and sign-in details</small></div></div>
-    <button class="btn ghost block profile-photo-button" data-act="choose-profile-photo">${I('image', 18)} Change profile photo</button>
+    <div class="row2 profile-photo-actions">
+      <button class="btn ghost grow" data-act="take-profile-photo">${I('camera', 18)} Take photo</button>
+      <button class="btn ghost grow" data-act="choose-profile-photo">${I('image', 18)} Upload photo</button>
+    </div>
     ${current.photo ? '<button class="btn ghost block" data-act="remove-profile-photo">Remove profile photo</button>' : ''}
     <form class="profile-form" data-act="save-profile">
       <label class="lbl" for="profile-name">Username / display name</label>
@@ -1080,6 +1107,11 @@ function readAsDataURL(file) {
   });
 }
 
+function cleanupProfileCropper() {
+  if (ui.cropper?.objectUrl && window.URL && URL.revokeObjectURL) URL.revokeObjectURL(ui.cropper.objectUrl);
+  ui.cropper = null;
+}
+
 async function resizedImage(file, maxDimension, label) {
   const source = await readAsDataURL(file);
   const image = new Image();
@@ -1098,8 +1130,194 @@ async function resizedImage(file, maxDimension, label) {
   return canvas.toDataURL('image/jpeg', 0.82);
 }
 
-const resizedProfilePhoto = file => resizedImage(file, 320, 'profile photo');
 const resizedCircleCover = file => resizedImage(file, 1600, 'circle cover');
+
+function drawProfileCrop() {
+  const cropper = ui.cropper;
+  const canvas = $('#crop-canvas');
+  if (!cropper || !canvas) return;
+  const context = canvas.getContext('2d');
+  if (!context) {
+    toast('Photo cropping is unavailable in this browser.');
+    return;
+  }
+
+  const width = canvas.width;
+  const height = canvas.height;
+  const image = cropper.image;
+  const fit = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+  cropper.scale = fit * cropper.zoom;
+  const drawnWidth = image.naturalWidth * cropper.scale;
+  const drawnHeight = image.naturalHeight * cropper.scale;
+  const maxX = Math.max(0, (drawnWidth - width) / 2);
+  const maxY = Math.max(0, (drawnHeight - height) / 2);
+  cropper.offsetX = Math.max(-maxX, Math.min(maxX, cropper.offsetX));
+  cropper.offsetY = Math.max(-maxY, Math.min(maxY, cropper.offsetY));
+  const x = (width - drawnWidth) / 2 + cropper.offsetX;
+  const y = (height - drawnHeight) / 2 + cropper.offsetY;
+
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = '#09090B';
+  context.fillRect(0, 0, width, height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(image, x, y, drawnWidth, drawnHeight);
+  const zoomValue = $('#crop-zoom-value');
+  if (zoomValue) zoomValue.textContent = `${cropper.zoom.toFixed(1)}x`;
+}
+
+function openProfileCropper(file) {
+  const loadCropper = async () => {
+    let source = '';
+    let objectUrl = '';
+    if (window.URL && URL.createObjectURL) {
+      try {
+        objectUrl = URL.createObjectURL(file);
+        source = objectUrl;
+      } catch {
+        source = '';
+      }
+    }
+    if (!source) source = await readAsDataURL(file);
+
+    const image = new Image();
+    try {
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error('Could not load the selected profile photo.'));
+        image.src = source;
+      });
+    } catch (error) {
+      if (objectUrl && URL.revokeObjectURL) URL.revokeObjectURL(objectUrl);
+      throw error;
+    }
+
+    ui.cropper = { image, objectUrl, zoom: 1, offsetX: 0, offsetY: 0, scale: 1, drag: null, returnToProfile: !!me() };
+    openFull(`
+      <div class="crop-screen">
+        <header class="crop-head">
+          <button class="btn ghost" data-act="cancel-profile-crop">Cancel</button>
+          <h2>Crop Profile Photo</h2>
+          <button class="btn pri sm" data-act="save-profile-crop">Save Photo</button>
+        </header>
+        <p class="sm muted crop-help">Drag to position your photo inside the circle.</p>
+        <div class="crop-workspace">
+          <div class="crop-frame">
+            <canvas id="crop-canvas" width="640" height="640" aria-label="Profile photo crop preview"></canvas>
+            <div class="crop-square" aria-hidden="true"></div>
+            <div class="crop-circle" aria-hidden="true"></div>
+          </div>
+          <div class="crop-controls">
+            <div class="crop-zoom-label"><label for="crop-zoom">Zoom</label><output id="crop-zoom-value">1.0x</output></div>
+            <input id="crop-zoom" type="range" min="1" max="3" step="0.01" value="1">
+            <button class="btn ghost crop-reset" data-act="reset-profile-crop">Reset</button>
+          </div>
+        </div>
+      </div>`, 'crop');
+
+    const canvas = $('#crop-canvas');
+    if (!canvas) throw new Error('Photo crop preview is unavailable.');
+    canvas.addEventListener('pointerdown', event => {
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      ui.cropper.drag = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        offsetX: ui.cropper.offsetX,
+        offsetY: ui.cropper.offsetY,
+        scaleX: canvas.width / rect.width,
+        scaleY: canvas.height / rect.height
+      };
+      canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener('pointermove', event => {
+      const drag = ui.cropper?.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      ui.cropper.offsetX = drag.offsetX + (event.clientX - drag.x) * drag.scaleX;
+      ui.cropper.offsetY = drag.offsetY + (event.clientY - drag.y) * drag.scaleY;
+      drawProfileCrop();
+    });
+    const stopDrag = event => {
+      if (ui.cropper?.drag?.pointerId === event.pointerId) ui.cropper.drag = null;
+    };
+    canvas.addEventListener('pointerup', stopDrag);
+    canvas.addEventListener('pointercancel', stopDrag);
+    drawProfileCrop();
+  };
+
+  loadCropper().catch(error => {
+    console.error('Profile photo cropper failed:', error);
+    toast('Could not open the profile photo cropper.');
+  });
+}
+
+function resetProfileCrop() {
+  if (!ui.cropper) return;
+  ui.cropper.zoom = 1;
+  ui.cropper.offsetX = 0;
+  ui.cropper.offsetY = 0;
+  const slider = $('#crop-zoom');
+  if (slider) slider.value = '1';
+  drawProfileCrop();
+}
+
+function cancelProfileCrop() {
+  const returnToProfile = !!ui.cropper?.returnToProfile;
+  closeOv();
+  if (returnToProfile) profileSheet();
+}
+
+function saveProfileCrop() {
+  const cropper = ui.cropper;
+  const canvas = $('#crop-canvas');
+  if (!cropper || !canvas || !cropper.scale) return toast('The crop preview is unavailable. Try selecting the photo again.');
+  try {
+    const image = cropper.image;
+    const frameSize = canvas.width;
+    const drawnWidth = image.naturalWidth * cropper.scale;
+    const drawnHeight = image.naturalHeight * cropper.scale;
+    const x = (frameSize - drawnWidth) / 2 + cropper.offsetX;
+    const y = (frameSize - drawnHeight) / 2 + cropper.offsetY;
+    const sourceSize = frameSize / cropper.scale;
+    const sourceX = Math.max(0, Math.min(image.naturalWidth - sourceSize, -x / cropper.scale));
+    const sourceY = Math.max(0, Math.min(image.naturalHeight - sourceSize, -y / cropper.scale));
+    const outputSize = Math.max(1, Math.min(1024, Math.round(sourceSize)));
+    const output = document.createElement('canvas');
+    output.width = outputSize;
+    output.height = outputSize;
+    const context = output.getContext('2d');
+    if (!context) throw new Error('Photo export is unavailable in this browser.');
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(image, sourceX, sourceY, sourceSize, sourceSize, 0, 0, outputSize, outputSize);
+    const photo = output.toDataURL('image/jpeg', 0.92);
+
+    if (me()) {
+      const account = DB.users[me()];
+      if (!account) return toast('Your profile is unavailable. Sign in again and retry.');
+      const previousPhoto = account.photo;
+      account.photo = photo;
+      if (!saveDB()) {
+        if (previousPhoto) account.photo = previousPhoto;
+        else delete account.photo;
+        return;
+      }
+      closeOv();
+      render();
+      profileSheet();
+    } else {
+      ui.pendingProfilePhoto = photo;
+      closeOv();
+      render();
+    }
+    toast('Profile photo updated.');
+  } catch (error) {
+    console.error('Profile photo crop export failed:', error);
+    toast('Could not save the cropped photo.');
+  }
+}
 
 async function stageFiles(fileList) {
   const files = [...fileList].filter(file => file && (!file.type || file.type.startsWith('image/') || file.type.startsWith('video/')));
@@ -1458,8 +1676,13 @@ function handleClick(event) {
         if ($('#overlays').innerHTML) settingsSheet(); else render();
         break;
       case 'open-settings': settingsSheet(); break;
+      case 'install-app': installApp(); break;
       case 'open-profile': profileSheet(); break;
-      case 'choose-profile-photo': openPicker('fi-profile'); break;
+      case 'choose-profile-photo': openPicker('fi-avatar'); break;
+      case 'take-profile-photo': openPicker('fi-avatar-camera'); break;
+      case 'reset-profile-crop': resetProfileCrop(); break;
+      case 'cancel-profile-crop': cancelProfileCrop(); break;
+      case 'save-profile-crop': saveProfileCrop(); break;
       case 'remove-profile-photo': {
         const account = userOf(me());
         delete account.photo;
@@ -1689,25 +1912,12 @@ async function handleSubmit(event) {
 
 function handleChange(event) {
   const target = event.target;
-  if (target.id === 'fi-profile') {
+  if (target.id === 'fi-avatar' || target.id === 'fi-avatar-camera') {
     const file = target.files && target.files[0];
+    target.value = '';
     if (!file) return;
     if (file.type && !file.type.startsWith('image/')) return toast('Please select an image for your profile photo.');
-    resizedProfilePhoto(file).then(photo => {
-      if (me()) {
-        userOf(me()).photo = photo;
-        saveDB();
-        render();
-        profileSheet();
-      } else {
-        ui.pendingProfilePhoto = photo;
-        render();
-      }
-      toast('Profile photo updated.');
-    }).catch(error => {
-      console.error('Profile photo processing failed:', error);
-      toast('Could not update the profile photo.');
-    });
+    openProfileCropper(file);
     return;
   }
   if (target.id === 'fi-camera' || target.id === 'fi-video' || target.id === 'fi-gallery') {
@@ -1768,8 +1978,26 @@ function handleChange(event) {
   }
 }
 
+function handleInput(event) {
+  const target = event.target;
+  if (target.id !== 'crop-zoom' || !ui.cropper) return;
+  ui.cropper.zoom = Math.max(1, Math.min(3, Number(target.value) || 1));
+  drawProfileCrop();
+}
+
 document.addEventListener('click', handleClick);
 document.addEventListener('submit', handleSubmit);
 document.addEventListener('change', handleChange);
+document.addEventListener('input', handleInput);
 window.addEventListener('hashchange', render);
+window.addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  if ($('#overlays [data-act="logout"]')) settingsSheet();
+});
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  if ($('#overlays [data-act="logout"]')) settingsSheet();
+});
+registerServiceWorker();
 render();
