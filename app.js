@@ -151,6 +151,7 @@ let cloudFailureNotified = false;
 let suppressCloudSync = false;
 let cloudAuthListener = null;
 let sharedJoinPromise = null;
+let qrLibraryPromise = null;
 
 try {
   if (window.supabase && typeof window.supabase.createClient === 'function') {
@@ -2218,11 +2219,11 @@ async function openShareSheet(cid, aid = '') {
     const cloudId = shareItem.cloudId;
     if (!cloudId) throw new Error('The shared item is not available in cloud storage yet.');
     const token = shareItem.inviteToken || shareTokenForNewLink();
-    const { error } = await supabaseClient.from(table).update({
-      is_link_shared: true,
-      invite_token: token
-    }).eq('id', cloudId).select('id').single();
+    const { error, count } = await supabaseClient.from(table)
+      .update({ is_link_shared: true, invite_token: token }, { count: 'exact' })
+      .eq('id', cloudId);
     if (error) throw error;
+    if (count !== 1) throw new Error('The share setting was not saved. Check your circle permissions and try again.');
     shareItem.isLinkShared = true;
     shareItem.inviteToken = token;
     saveDB();
@@ -2253,23 +2254,55 @@ function openInviteSheet(cid, aid = '') {
         <input readonly value="${esc(url)}" id="inv-url">
         <button class="btn pri sm" id="copy-invite-link" data-act="copy-link">Copy Invite Link</button>
       </div>
-      <div class="qrbox" id="qr-target"></div>
-      <small>Scan to view ${esc(title)} • Invite code ${esc(token.slice(-8).toUpperCase())}</small>
       <button class="btn ghost block" style="margin-top:14px" data-act="share-invite">${I('share', 18)} Share Link</button>
+      <button class="btn ghost block" style="margin-top:8px" id="show-invite-qr" data-act="show-invite-qr">Show QR code</button>
+      <div class="qrbox" id="qr-target" hidden></div>
+      <small>Invite code ${esc(token.slice(-8).toUpperCase())}</small>
     </div>
   `);
-  const qrTarget = $('#qr-target');
-  if (qrTarget && typeof window.qrcode === 'function') {
-    try {
-      const qr = window.qrcode(0, 'M');
-      qr.addData(url);
-      qr.make();
-      qrTarget.innerHTML = qr.createSvgTag({ scalable: true });
-    } catch (error) {
-      console.error('QR generation failed:', error);
-      qrTarget.textContent = 'QR code unavailable. Copy the invite link instead.';
-    }
-  } else if (qrTarget) qrTarget.textContent = 'QR code library unavailable. Copy the invite link instead.';
+}
+
+function loadQrLibrary() {
+  if (typeof window.qrcode === 'function') return Promise.resolve();
+  if (qrLibraryPromise) return qrLibraryPromise;
+  qrLibraryPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (typeof window.qrcode === 'function') resolve();
+      else reject(new Error('The QR code library loaded without exposing its generator.'));
+    };
+    script.onerror = () => reject(new Error('The QR code library could not be loaded.'));
+    document.head.appendChild(script);
+  }).catch(error => {
+    qrLibraryPromise = null;
+    throw error;
+  });
+  return qrLibraryPromise;
+}
+
+async function showInviteQr() {
+  const target = $('#qr-target');
+  const button = $('#show-invite-qr');
+  if (!target || !button) return;
+  target.hidden = false;
+  target.textContent = 'Loading QR code…';
+  button.disabled = true;
+  try {
+    await loadQrLibrary();
+    if (!target.isConnected) return;
+    const input = $('#inv-url');
+    const qr = window.qrcode(0, 'M');
+    qr.addData(input?.value || '');
+    qr.make();
+    target.innerHTML = qr.createSvgTag({ scalable: true });
+    button.textContent = 'QR code ready';
+  } catch (error) {
+    console.error('QR generation failed:', error);
+    if (target.isConnected) target.textContent = 'QR code unavailable. Copy or share the link above.';
+    button.disabled = false;
+  }
 }
 
 function formatVoiceDuration(seconds) {
@@ -4039,6 +4072,7 @@ async function handleClick(event) {
       case 'open-share': await openShareSheet(cid || ui.targetCircle, aid || ''); break;
       case 'copy-link': copyInviteLink(); break;
       case 'share-invite': await shareInviteLink(); break;
+      case 'show-invite-qr': await showInviteQr(); break;
       case 'circle-menu': openCircleMenu(cid); break;
       case 'album-menu': openAlbumMenu(aid); break;
       case 'post-menu': openPostMenu(pid); break;
