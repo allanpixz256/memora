@@ -9,7 +9,7 @@ create unique index if not exists circles_invite_token_unique
   on public.circles(invite_token) where invite_token is not null;
 create unique index if not exists albums_invite_token_unique
   on public.albums(invite_token) where invite_token is not null;
-
+Simplify Memora share flow and reduce QR/invite overhead
 create or replace function public.memora_request_share_token()
 returns text
 language sql
