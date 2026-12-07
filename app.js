@@ -1176,7 +1176,7 @@ async function joinSharedInvite(pending) {
     const circle = DB.circles.find(item => item.cloudId === circleId || item.id === circleId);
     const album = albumId ? DB.albums.find(item => item.cloudId === albumId || item.id === albumId) : null;
     if (!circle) throw new Error('You joined, but the shared album could not be loaded.');
-const matchedAlbum = album || DB.albums.find(item => item.circleId === circle.id || item.circleId === circle.cloudId) || null;
+const matchedAlbum = album || DB.albums.find(item => item.circle === circle.id || item.circle === circle.cloudId) || null;
     clearPendingShare();
     ui.guestMode = false;
     ui.guestData = null;
