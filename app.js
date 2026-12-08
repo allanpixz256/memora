@@ -958,16 +958,19 @@ async function pullCloudData() {
       });
     });
     remotePosts.forEach(post => post.comments.sort((a, b) => a.ts - b.ts));
+    const unsyncedCircles = oldCircles.filter(circle => !circle.cloudSynced);
+    const unsyncedAlbums = oldAlbums.filter(album => !album.cloudSynced);
     const unsyncedPosts = oldPosts.filter(post => !post.cloudSynced);
 
-    DB.circles = [...remoteCircles, ...oldCircles.filter(circle => !circle.cloudSynced)];
-    DB.albums = [...remoteAlbums, ...oldAlbums.filter(album => !album.cloudSynced)];
+    DB.circles = [...remoteCircles, ...unsyncedCircles];
+    DB.albums = [...remoteAlbums, ...unsyncedAlbums];
     DB.posts = [...remotePosts, ...unsyncedPosts].sort((a, b) => b.ts - a.ts);
     suppressCloudSync = true;
     try { saveDB(); } finally { suppressCloudSync = false; }
     return true;
   })().finally(() => { cloudPullPromise = null; });
   return cloudPullPromise;
+}
 }
 
 function scheduleCloudPull() {
