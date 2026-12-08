@@ -322,9 +322,11 @@ async function existingCloudId(table, localId) {
 }
 
 async function syncLocalToCloud() {
+async function syncLocalToCloud() {
   const authUser = cloudSession.user;
   const authId = authUser.id;
-  const account = DB.users[me()];
+  const currentUserId = me();
+  const account = DB.users[authId] || DB.users[currentUserId];
   if (!account) throw new Error('The signed-in profile is missing locally.');
 
   let avatarUrl = account.photo?.startsWith('data:') ? (account.photoUrl || account.photo) : (account.photo || null);
@@ -347,6 +349,7 @@ async function syncLocalToCloud() {
   };
   const { error: profileError } = await supabaseClient.from('profiles').upsert(profileRow, { onConflict: 'id' });
   if (profileError) throw profileError;
+  account.id = authId;
   account.cloudId = authId;
   if (avatarUrl && account.photo?.startsWith('data:')) account.photoUrl = avatarUrl;
 
@@ -355,9 +358,13 @@ async function syncLocalToCloud() {
     DB.cloudDeletes = DB.cloudDeletes.filter(item => item !== deletion);
   }
 
-  for (const circle of DB.circles.filter(item => item.members.includes(me()))) {
-    if (!circle.cloudId && !circle.ownerId) circle.ownerId = authId;
+  for (const circle of DB.circles.filter(item => (item.members || []).includes(authId) || (currentUserId && (item.members || []).includes(currentUserId)))) {
+    if (!isCloudUuid(circle.ownerId) && (!circle.ownerId || circle.ownerId === currentUserId)) {
+      circle.ownerId = authId;
+    }
+    if (!circle.members.includes(authId)) circle.members.push(authId);
     circle.cloudId = circle.cloudId || await existingCloudId('circles', circle.id) || cloudUuid();
+
     let coverUrl = circle.cover?.startsWith('data:') ? (circle.coverUrl || circle.cover) : (circle.cover || null);
     if (coverUrl?.startsWith('data:')) {
       toast(`Uploading ${circle.name} background…`);
@@ -365,6 +372,8 @@ async function syncLocalToCloud() {
       coverUrl = uploaded.url;
       circle.coverUrl = coverUrl;
     }
+
+    const effectiveOwnerId = isCloudUuid(circle.ownerId) ? circle.ownerId : authId;
     const circleRow = {
       id: circle.cloudId,
       local_id: circle.id,
@@ -374,11 +383,12 @@ async function syncLocalToCloud() {
       invite_code: circle.code,
       is_link_shared: !!circle.isLinkShared,
       invite_token: circle.inviteToken || null,
-      created_by: isCloudUuid(circle.ownerId) ? circle.ownerId : authId
+      created_by: effectiveOwnerId
     };
     const { error: circleError } = await supabaseClient.from('circles').upsert(circleRow, { onConflict: 'id' });
     if (circleError) throw circleError;
-    if (circle.ownerId === authId) {
+
+    if (effectiveOwnerId === authId) {
       const { data: existingMember, error: memberLookupError } = await supabaseClient.from('circle_members')
         .select('user_id').eq('circle_id', circle.cloudId).eq('user_id', authId).maybeSingle();
       if (memberLookupError) throw memberLookupError;
@@ -388,7 +398,7 @@ async function syncLocalToCloud() {
           user_id: authId,
           role: 'owner'
         });
-        if (memberError) throw memberError;
+        if (memberError && memberError.code !== '23505') throw memberError;
       }
     }
     circle.cloudSynced = true;
@@ -399,7 +409,7 @@ async function syncLocalToCloud() {
     const circle = circleOf(album.circle);
     if (!circle?.cloudId) continue;
     album.cloudId = album.cloudId || await existingCloudId('albums', album.id) || cloudUuid();
-    if (!album.createdBy) album.createdBy = me();
+    if (!album.createdBy || album.createdBy === currentUserId) album.createdBy = authId;
     albumCloudIds.set(album.id, album.cloudId);
   }
   for (const album of DB.albums) {
@@ -421,14 +431,18 @@ async function syncLocalToCloud() {
   }
 
   const uploadItems = DB.posts
-    .filter(post => post.u === authId && post.imgs.length && post.imgs.some(image => !/^https?:\/\//i.test(image.url || '')))
+    .filter(post => (post.u === authId || (currentUserId && post.u === currentUserId)) && post.imgs.length && post.imgs.some(image => !/^https?:\/\//i.test(image.url || '')))
     .reduce((sum, post) => sum + post.imgs.length, 0);
   let uploadedCount = 0;
+
   for (const post of DB.posts) {
     const circle = circleOf(post.circle);
     const album = albumOf(post.album);
     if (!circle?.cloudId || !album?.cloudId || !post.imgs.length) continue;
-    if (post.u === authId) {
+
+    const isOwnPost = post.u === authId || (currentUserId && post.u === currentUserId);
+    if (isOwnPost) {
+      post.u = authId;
       post.cloudId = post.cloudId || cloudUuid();
       for (const [position, image] of post.imgs.entries()) {
         let mediaUrl = image.url || '';
@@ -463,7 +477,7 @@ async function syncLocalToCloud() {
           delete image.thumbnailBlob;
         }
         const row = {
-          id: image.cloudId || cloudUuid(),
+          id: isCloudUuid(image.cloudId) ? image.cloudId : cloudUuid(),
           post_id: post.cloudId,
           local_post_id: post.id,
           position: Number.isInteger(image.position) ? image.position : position,
@@ -489,8 +503,9 @@ async function syncLocalToCloud() {
         image.position = Number.isInteger(image.position) ? image.position : position;
       }
     }
+
     const anchorPhotoId = post.imgs[0]?.cloudId;
-    if (!anchorPhotoId) continue;
+    if (!anchorPhotoId || !isCloudUuid(post.cloudId)) continue;
 
     for (const image of post.imgs) {
       if (!image.cloudId || !image.quickReactionsPending) continue;
@@ -540,7 +555,8 @@ async function syncLocalToCloud() {
     const orderedComments = [...postComments].sort((a, b) =>
       Number(!!a.parentId) - Number(!!b.parentId) || a.ts - b.ts);
     for (const comment of orderedComments) {
-      if (comment.u !== authId) continue;
+      if (comment.u !== authId && comment.u !== currentUserId) continue;
+      if (comment.u !== authId) comment.u = authId;
       if (comment.audioLocalKey && !comment.audioPath) {
         const audioBlob = await readCachedMedia(comment.audioLocalKey);
         if (!audioBlob) throw new Error('A locally saved voice note is unavailable.');
@@ -571,6 +587,7 @@ async function syncLocalToCloud() {
 
   suppressCloudSync = true;
   try { saveDB(); } finally { suppressCloudSync = false; }
+}
 }
 
 async function syncCloudNow() {
