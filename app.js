@@ -2221,7 +2221,7 @@ function openStaging() {
   `);
 }
 
-async function openShareSheet(cid, aid = '') {
+async function openShareSheet(cid, aid = '', button = null) {
   const c = circleOf(cid);
   if (!c) return toast('That circle is no longer available.');
   const album = aid ? albumOf(aid) : null;
@@ -2230,10 +2230,22 @@ async function openShareSheet(cid, aid = '') {
   if (!cloudReady()) return toast('Sign in to create a shareable invite link.');
   if (!c.members.includes(me())) return toast('Only circle members can share this circle.');
   const shareItem = album || c;
+  const posts = DB.posts.filter(post => post.circle === cid && (!album || post.album === aid));
+  const needsSync = !c.cloudSynced || !c.cloudId
+    || (album && (!album.cloudSynced || !album.cloudId))
+    || posts.some(post => !post.cloudSynced || post.imgs.some(image =>
+      !image.cloudId || !/^https?:\/\//i.test(image.url || '')
+    ));
+  const originalButtonHTML = button?.innerHTML;
   try {
-    if (!c.cloudId || (album && !album.cloudId)) {
+    if (needsSync) {
+      if (button) {
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        button.textContent = 'Syncing…';
+      }
       const synced = await syncCloudNow();
-      if (!synced) throw new Error('The circle must sync before it can be shared.');
+      if (!synced) return;
     }
     const table = album ? 'albums' : 'circles';
     const cloudId = shareItem.cloudId;
@@ -2251,6 +2263,12 @@ async function openShareSheet(cid, aid = '') {
   } catch (error) {
     console.error('Creating share invite failed:', error);
     toast(`Could not create the share link. ${cloudErrorMessage(error)}`);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      if (originalButtonHTML !== undefined && button.isConnected) button.innerHTML = originalButtonHTML;
+    }
   }
 }
 
@@ -4089,7 +4107,7 @@ async function handleClick(event) {
       case 'continue-subalbum':
         closeOv(); ui.targetCircle = cid; ui.targetAlbum = aid; location.hash = `#/circle/${cid}/album/${aid}`; render(); break;
       case 'open-invite': closeOv(); openInviteSheet(cid || ui.targetCircle); break;
-      case 'open-share': await openShareSheet(cid || ui.targetCircle, aid || ''); break;
+      case 'open-share': await openShareSheet(cid || ui.targetCircle, aid || '', control); break;
       case 'copy-link': copyInviteLink(); break;
       case 'share-invite': await shareInviteLink(); break;
       case 'show-invite-qr': await showInviteQr(); break;
