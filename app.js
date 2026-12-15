@@ -971,7 +971,6 @@ async function pullCloudData() {
   })().finally(() => { cloudPullPromise = null; });
   return cloudPullPromise;
 }
-}
 
 function scheduleCloudPull() {
   if (!cloudReady()) return;
