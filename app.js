@@ -144,6 +144,7 @@ let cloudStatusMessage = 'Changes are saved on this device.';
 let cloudSyncTimer = null;
 let cloudPullTimer = null;
 let cloudSyncPromise = null;
+let cloudSyncError = null;
 let cloudPullPromise = null;
 let cloudActivationPromise = null;
 let cloudActiveUserId = '';
@@ -592,6 +593,7 @@ async function syncCloudNow() {
   if (!cloudReady()) return false;
   if (cloudSyncPromise) return cloudSyncPromise;
   cloudSyncPromise = (async () => {
+    cloudSyncError = null;
     setCloudStatus('syncing', 'Syncing your circles and media…');
     try {
       await syncLocalToCloud();
@@ -599,6 +601,7 @@ async function syncCloudNow() {
       setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
       return true;
     } catch (error) {
+      cloudSyncError = error;
       console.error('Supabase sync failed:', error);
       setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
       if (!cloudFailureNotified) {
@@ -2235,15 +2238,40 @@ async function openShareSheet(cid, aid = '', button = null) {
       !image.cloudId || !/^https?:\/\//i.test(image.url || '')
     ));
   const originalButtonHTML = button?.innerHTML;
+  let shareSyncError = null;
+  let failureStage = 'cloud-item-resolution';
+  let shareFailureLogged = false;
+  const logShareFailure = error => {
+    if (shareFailureLogged) return;
+    shareFailureLogged = true;
+    const circle = DB.circles.find(item => item.id === c.id) || c;
+    console.error('Could not create share link; circle and Supabase details:', {
+      circle: {
+        id: circle.id,
+        cloudId: circle.cloudId,
+        name: circle.name,
+        invite_token: circle.inviteToken || null,
+        is_link_shared: !!circle.isLinkShared
+      },
+      failureStage,
+      syncError: shareSyncError,
+      shareTokenError: failureStage === 'share-token-generation' || failureStage === 'share-token-save' ? error : null,
+      error
+    });
+  };
   try {
     if (needsSync) {
+      failureStage = 'cloud-sync';
       if (button) {
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
         button.textContent = 'Syncing…';
       }
       const synced = await syncCloudNow();
-      if (!synced) return;
+      if (!synced) {
+        shareSyncError = cloudSyncError;
+        throw shareSyncError || new Error('Cloud sync failed.');
+      }
     }
     const shareItem = album
       ? DB.albums.find(item => item.id === album.id)
@@ -2251,9 +2279,13 @@ async function openShareSheet(cid, aid = '', button = null) {
     const table = album ? 'albums' : 'circles';
     const cloudId = shareItem?.cloudId;
     if (!cloudId || !shareItem.cloudSynced) {
-      throw new Error('The shared item is not available in cloud storage yet.');
+      const error = new Error('The shared item is not available in cloud storage yet.');
+      logShareFailure(error);
+      throw error;
     }
+    failureStage = 'share-token-generation';
     const token = shareItem.inviteToken || shareTokenForNewLink();
+    failureStage = 'share-token-save';
     const { error, count } = await supabaseClient.from(table)
       .update({ is_link_shared: true, invite_token: token }, { count: 'exact' })
       .eq('id', cloudId);
@@ -2264,8 +2296,8 @@ async function openShareSheet(cid, aid = '', button = null) {
     saveDB();
     openInviteSheet(cid, aid);
   } catch (error) {
-    console.error('Creating share invite failed:', error);
-    toast(`Could not create the share link. ${cloudErrorMessage(error)}`);
+    logShareFailure(error);
+    toast(`Could not create the share link: ${cloudErrorMessage(error)}`);
   } finally {
     if (button) {
       button.disabled = false;
