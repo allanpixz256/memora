@@ -322,7 +322,6 @@ async function existingCloudId(table, localId) {
 }
 
 async function syncLocalToCloud() {
-async function syncLocalToCloud() {
   const authUser = cloudSession.user;
   const authId = authUser.id;
   const currentUserId = me();
@@ -587,7 +586,6 @@ async function syncLocalToCloud() {
 
   suppressCloudSync = true;
   try { saveDB(); } finally { suppressCloudSync = false; }
-}
 }
 
 async function syncCloudNow() {
@@ -2230,7 +2228,6 @@ async function openShareSheet(cid, aid = '', button = null) {
   if (isGuestReadonly()) return openInviteSheet(cid, aid);
   if (!cloudReady()) return toast('Sign in to create a shareable invite link.');
   if (!c.members.includes(me())) return toast('Only circle members can share this circle.');
-  const shareItem = album || c;
   const posts = DB.posts.filter(post => post.circle === cid && (!album || post.album === aid));
   const needsSync = !c.cloudSynced || !c.cloudId
     || (album && (!album.cloudSynced || !album.cloudId))
@@ -2248,9 +2245,14 @@ async function openShareSheet(cid, aid = '', button = null) {
       const synced = await syncCloudNow();
       if (!synced) return;
     }
+    const shareItem = album
+      ? DB.albums.find(item => item.id === album.id)
+      : DB.circles.find(item => item.id === c.id);
     const table = album ? 'albums' : 'circles';
-    const cloudId = shareItem.cloudId;
-    if (!cloudId) throw new Error('The shared item is not available in cloud storage yet.');
+    const cloudId = shareItem?.cloudId;
+    if (!cloudId || !shareItem.cloudSynced) {
+      throw new Error('The shared item is not available in cloud storage yet.');
+    }
     const token = shareItem.inviteToken || shareTokenForNewLink();
     const { error, count } = await supabaseClient.from(table)
       .update({ is_link_shared: true, invite_token: token }, { count: 'exact' })
