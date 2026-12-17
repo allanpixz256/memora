@@ -2241,11 +2241,12 @@ async function openShareSheet(cid, aid = '', button = null) {
   let shareSyncError = null;
   let failureStage = 'cloud-item-resolution';
   let shareFailureLogged = false;
+  let syncTimeoutId = null;
   const logShareFailure = error => {
     if (shareFailureLogged) return;
     shareFailureLogged = true;
     const circle = DB.circles.find(item => item.id === c.id) || c;
-    console.error('Could not create share link; circle and Supabase details:', {
+    console.error('Could not create share link:', error, {
       circle: {
         id: circle.id,
         cloudId: circle.cloudId,
@@ -2267,19 +2268,34 @@ async function openShareSheet(cid, aid = '', button = null) {
         button.setAttribute('aria-busy', 'true');
         button.textContent = 'Syncing…';
       }
-      const synced = await syncCloudNow();
-      if (!synced) {
-        shareSyncError = cloudSyncError;
-        throw shareSyncError || new Error('Cloud sync failed.');
-      }
+      setCloudStatus('syncing', 'Syncing your circles and media…');
+      clearTimeout(cloudSyncTimer);
+      const syncOperation = cloudSyncPromise
+        ? cloudSyncPromise.then(synced => {
+          if (!synced) throw cloudSyncError || new Error('Cloud sync failed.');
+        })
+        : syncLocalToCloud();
+      await Promise.race([
+        syncOperation,
+        new Promise((_, reject) => {
+          syncTimeoutId = setTimeout(() => reject(new Error('Sync timed out')), 10000);
+        })
+      ]);
+      setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
     }
     const shareItem = album
       ? DB.albums.find(item => item.id === album.id)
       : DB.circles.find(item => item.id === c.id);
     const table = album ? 'albums' : 'circles';
     const cloudId = shareItem?.cloudId;
-    if (!cloudId || !shareItem.cloudSynced) {
-      const error = new Error('The shared item is not available in cloud storage yet.');
+    if (!cloudId) {
+      const itemName = album ? 'album' : 'circle';
+      const error = new Error(`The shared ${itemName} still has no cloud ID after syncing.`);
+      logShareFailure(error);
+      throw error;
+    }
+    if (!shareItem.cloudSynced) {
+      const error = new Error('The shared item has a cloud ID but is not marked as synced.');
       logShareFailure(error);
       throw error;
     }
@@ -2296,14 +2312,20 @@ async function openShareSheet(cid, aid = '', button = null) {
     saveDB();
     openInviteSheet(cid, aid);
   } catch (error) {
+    if (failureStage === 'cloud-sync' && !shareSyncError) shareSyncError = error;
+    if (failureStage === 'cloud-sync') {
+      setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
+    }
     logShareFailure(error);
     toast(`Could not create the share link: ${cloudErrorMessage(error)}`);
   } finally {
+    clearTimeout(syncTimeoutId);
     if (button) {
       button.disabled = false;
       button.removeAttribute('aria-busy');
       if (originalButtonHTML !== undefined && button.isConnected) button.innerHTML = originalButtonHTML;
     }
+    render();
   }
 }
 
