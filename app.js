@@ -1190,12 +1190,13 @@ async function joinSharedInvite(pending) {
     });
     if (error) throw error;
     await pullCloudData();
-    const circleId = data?.circle_id;
+    const circleId = data?.circle_id || data?.id || pending.circleId;
     const albumId = data?.album_id || pending.albumId;
     const circle = DB.circles.find(item => item.cloudId === circleId || item.id === circleId);
-    const album = albumId ? DB.albums.find(item => item.cloudId === albumId || item.id === albumId) : null;
-    if (!circle) throw new Error('You joined, but the shared album could not be loaded.');
-const matchedAlbum = album || DB.albums.find(item => item.circle === circle.id || item.circle === circle.cloudId) || null;
+    if (!circle) throw new Error('You joined, but the shared circle could not be loaded.');
+    const album = (albumId ? DB.albums.find(item => item.cloudId === albumId || item.id === albumId) : null)
+      || DB.albums.find(item => item.circleId === circle.id || item.circleId === circle.cloudId)
+      || null;
     clearPendingShare();
     ui.guestMode = false;
     ui.guestData = null;
@@ -1207,8 +1208,8 @@ const matchedAlbum = album || DB.albums.find(item => item.circle === circle.id |
     ui.pendingCommentDraft = '';
     ui.pendingCommentPostId = '';
     ui.targetCircle = circle.id;
-    ui.targetAlbum = matchedAlbum?.id || '';
-    location.hash = matchedAlbum ? `#/circle/${circle.id}/album/${matchedAlbum.id}` : `#/circle/${circle.id}`;
+    ui.targetAlbum = album?.id || '';
+    location.hash = album ? `#/circle/${circle.id}/album/${album.id}` : `#/circle/${circle.id}`;
     render();
     if (pending.viewer?.pid) {
       requestAnimationFrame(() => {
