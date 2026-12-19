@@ -144,6 +144,7 @@ let cloudStatusMessage = 'Changes are saved on this device.';
 let cloudSyncTimer = null;
 let cloudPullTimer = null;
 let cloudSyncPromise = null;
+let cloudSyncRequested = false;
 let cloudSyncError = null;
 let cloudPullPromise = null;
 let cloudActivationPromise = null;
@@ -213,10 +214,11 @@ let DB = (() => {
 
 function saveDB() {
   try {
-    window.localStorage.setItem(KEY, JSON.stringify(DB));
+    window.localStorage.setItem(KEY, JSON.stringify(DB, (key, value) => key === 'audioLocalUrl' ? undefined : value));
     if (cloudSession && !suppressCloudSync) scheduleCloudSync();
     return true;
-  } catch {
+  } catch (error) {
+    console.error('[localStorage] save failed:', error);
     toast('Storage unavailable or full — changes may not persist');
     return false;
   }
@@ -257,7 +259,17 @@ function cloudStatusHTML() {
 function scheduleCloudSync() {
   if (!cloudReady() || suppressCloudSync) return;
   clearTimeout(cloudSyncTimer);
-  cloudSyncTimer = setTimeout(() => { syncCloudNow(); }, 650);
+  cloudSyncTimer = setTimeout(() => {
+    cloudSyncTimer = null;
+    syncCloudNow();
+  }, 650);
+}
+
+function syncLocalChangesNow() {
+  if (!cloudReady()) return;
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = null;
+  syncCloudNow();
 }
 
 async function uploadCloudMedia(source, path, mime = 'application/octet-stream') {
@@ -291,12 +303,28 @@ async function uploadVoiceNote(blob, path, mime) {
     upsert: true,
     cacheControl: '3600'
   });
-  if (error) throw error;
+  if (error) {
+    console.error('[voice-notes] upload failed:', error);
+    error.table = 'voice-notes';
+    error.operation = 'upload';
+    throw error;
+  }
   const { data, error: signedUrlError } = await supabaseClient.storage
     .from('voice-notes')
     .createSignedUrl(path, 3600);
-  if (signedUrlError) throw signedUrlError;
-  if (!data?.signedUrl) throw new Error('Supabase did not return a signed voice-note URL.');
+  if (signedUrlError) {
+    console.error('[voice-notes] createSignedUrl failed:', signedUrlError);
+    signedUrlError.table = 'voice-notes';
+    signedUrlError.operation = 'createSignedUrl';
+    throw signedUrlError;
+  }
+  if (!data?.signedUrl) {
+    const error = new Error('Supabase did not return a signed voice-note URL.');
+    error.table = 'voice-notes';
+    error.operation = 'createSignedUrl';
+    console.error('[voice-notes] createSignedUrl failed:', error);
+    throw error;
+  }
   return { url: data.signedUrl, path };
 }
 
@@ -309,6 +337,20 @@ function audioExtension(mime) {
   if (subtype === 'mp4' || subtype === 'x-m4a') return 'm4a';
   if (subtype === 'ogg' || subtype === 'opus') return 'ogg';
   return 'webm';
+}
+
+function voiceUrlNeedsRefresh(url) {
+  if (!url) return true;
+  try {
+    const token = new URL(url, location.href).searchParams.get('token');
+    const payload = token?.split('.')[1];
+    if (!payload) return false;
+    const claims = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
+    return Number.isFinite(Number(claims.exp)) && Number(claims.exp) * 1000 <= Date.now() + 60000;
+  } catch (error) {
+    console.warn('Voice-note URL expiration could not be checked:', error);
+    return false;
+  }
 }
 
 function voiceNotePaths(post) {
@@ -342,7 +384,7 @@ async function writeCloudRow(table, payload, matchColumns, { ignoreExisting = fa
   };
   const updateExisting = async existing => {
     if (ignoreExisting) return { data: existing, error: null };
-    let query = supabaseClient.from(table).update(payload).eq('id', existing.id);
+    let query = supabaseClient.from(table).update({ ...payload, id: existing.id }).eq('id', existing.id);
     if (returning) query = query.select(returning).maybeSingle();
     const result = await query;
     logCloudWriteError('update', table, payload, result.error);
@@ -574,6 +616,11 @@ async function syncLocalToCloud() {
             .eq('photo_id', image.cloudId)
             .eq('user_id', authId)
             .eq('emoji', emoji);
+          logCloudWriteError('delete', 'photo_reactions', {
+            photo_id: image.cloudId,
+            user_id: authId,
+            emoji
+          }, error);
           if (error) throw error;
         }
       }
@@ -598,8 +645,14 @@ async function syncLocalToCloud() {
     } else {
       const { error } = await supabaseClient.from('reactions').delete()
         .eq('post_id', post.cloudId).eq('user_id', authId).eq('value', 'like');
+      logCloudWriteError('delete', 'reactions', {
+        post_id: post.cloudId,
+        user_id: authId,
+        value: 'like'
+      }, error);
       if (error) throw error;
     }
+    post.likesPending = false;
 
     const postComments = post.comments || [];
     const commentCloudIds = new Map();
@@ -614,8 +667,22 @@ async function syncLocalToCloud() {
       if (comment.u !== authId && comment.u !== currentUserId) continue;
       if (comment.u !== authId) comment.u = authId;
       if (comment.audioLocalKey && !comment.audioPath) {
-        const audioBlob = await readCachedMedia(comment.audioLocalKey);
-        if (!audioBlob) throw new Error('A locally saved voice note is unavailable.');
+        let audioBlob;
+        try {
+          audioBlob = await readCachedMedia(comment.audioLocalKey);
+        } catch (error) {
+          error.table = 'voice-notes';
+          error.operation = 'read-cache';
+          console.error('[voice-notes] read-cache failed:', error);
+          throw error;
+        }
+        if (!audioBlob) {
+          const error = new Error('A locally saved voice note is unavailable.');
+          error.table = 'voice-notes';
+          error.operation = 'read-cache';
+          console.error('[voice-notes] read-cache failed:', error);
+          throw error;
+        }
         const mime = comment.audioMime || audioBlob.type || 'audio/webm';
         const path = `${authId}/${circle.cloudId}/${post.cloudId}/${comment.id}.${audioExtension(mime)}`;
         const uploadedAudio = await uploadVoiceNote(audioBlob, path, mime);
@@ -638,6 +705,7 @@ async function syncLocalToCloud() {
       };
       const { error } = await writeCloudRow('comments', commentRow, ['post_id', 'local_id']);
       if (error) throw error;
+      comment.cloudSynced = true;
     }
     post.cloudSynced = true;
   }
@@ -648,7 +716,10 @@ async function syncLocalToCloud() {
 
 async function syncCloudNow() {
   if (!cloudReady()) return false;
-  if (cloudSyncPromise) return cloudSyncPromise;
+  if (cloudSyncPromise) {
+    cloudSyncRequested = true;
+    return cloudSyncPromise;
+  }
   cloudSyncPromise = (async () => {
     cloudSyncError = null;
     setCloudStatus('syncing', 'Syncing your circles and media…');
@@ -659,7 +730,7 @@ async function syncCloudNow() {
       return true;
     } catch (error) {
       cloudSyncError = error;
-      console.error('Supabase sync failed:', error);
+      console.error(`[${error?.table || 'sync'}] sync failed:`, error);
       setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
       if (!cloudFailureNotified) {
         cloudFailureNotified = true;
@@ -668,6 +739,10 @@ async function syncCloudNow() {
       return false;
     } finally {
       cloudSyncPromise = null;
+      if (cloudSyncRequested) {
+        cloudSyncRequested = false;
+        setTimeout(() => { syncCloudNow(); }, 0);
+      }
     }
   })();
   return cloudSyncPromise;
@@ -847,9 +922,25 @@ async function pullCloudData() {
   cloudPullPromise = (async () => {
     const tables = ['profiles', 'circles', 'circle_members', 'albums', 'photos', 'reactions', 'comments', 'photo_reactions'];
     const responses = await Promise.all(tables.map(table => supabaseClient.from(table).select('*')));
-    const failed = responses.find(response => response.error);
-    if (failed) throw failed.error;
+    const failedIndex = responses.findIndex(response => response.error);
+    if (failedIndex >= 0) {
+      const error = responses[failedIndex].error;
+      error.table = tables[failedIndex];
+      error.operation = 'select';
+      console.error(`[${tables[failedIndex]}] select failed:`, error);
+      throw error;
+    }
     const [profiles, circles, members, albums, photos, reactions, comments, photoReactions] = responses.map(response => response.data || []);
+    const audioUrlByCommentId = new Map(await Promise.all(comments.map(async row => {
+      if (!row.audio_path || !voiceUrlNeedsRefresh(row.audio_url)) return [row.id, row.audio_url || ''];
+      const { data, error } = await supabaseClient.storage.from('voice-notes').createSignedUrl(row.audio_path, 3600);
+      if (error || !data?.signedUrl) {
+        console.error('[voice-notes] createSignedUrl failed:', error || new Error('Supabase did not return a signed voice-note URL.'));
+        toast('Could not refresh a voice note link. It will retry the next time you sync.');
+        return [row.id, null];
+      }
+      return [row.id, data.signedUrl];
+    })));
 
     for (const row of profiles) {
       const current = DB.users[row.id] || {};
@@ -963,7 +1054,8 @@ async function pullCloudData() {
         ts: Date.parse(firstPhoto.created_at) || Date.now(),
         caption: firstPhoto.caption || '',
         imgs,
-        likes: [],
+        likes: current?.likesPending ? [...(current.likes || [])] : [],
+        likesPending: !!current?.likesPending,
         reacts: {},
         comments: []
       };
@@ -990,6 +1082,7 @@ async function pullCloudData() {
     reactions.forEach(row => {
       const post = postByCloudId.get(row.post_id);
       if (!post) return;
+      if (post.likesPending && row.value === 'like' && row.user_id === me()) return;
       if (row.value === 'like' && !post.likes.includes(row.user_id)) post.likes.push(row.user_id);
       else if (row.value !== 'like') post.reacts[row.user_id] = row.value;
     });
@@ -1000,6 +1093,7 @@ async function pullCloudData() {
       const localId = row.local_id || row.id;
       const oldPost = oldPosts.find(item => item.id === post.id || item.cloudId === row.post_id);
       const oldComment = oldPost?.comments?.find(item => item.id === localId || item.cloudId === row.id);
+      const pulledAudioUrl = audioUrlByCommentId.get(row.id);
       post.comments.push({
         ...(oldComment || {}),
         id: localId,
@@ -1008,17 +1102,30 @@ async function pullCloudData() {
         postId: post.id,
         u: row.user_id,
         text: row.content || '',
-        audioUrl: row.audio_url || oldComment?.audioUrl || '',
+        audioUrl: pulledAudioUrl === null ? '' : (pulledAudioUrl || oldComment?.audioUrl || ''),
         audioPath: row.audio_path || oldComment?.audioPath || '',
         audioDuration: Number(row.audio_duration) || oldComment?.audioDuration || 0,
         ts: Date.parse(row.created_at) || Date.now(),
-        likes: []
+        likes: [],
+        cloudSynced: true
       });
     });
-    remotePosts.forEach(post => post.comments.sort((a, b) => a.ts - b.ts));
+    remotePosts.forEach(post => {
+      const oldPost = oldPosts.find(item => item.id === post.id || item.cloudId === post.cloudId);
+      const remoteCommentIds = new Set(post.comments.flatMap(comment => [comment.id, comment.cloudId]));
+      for (const comment of oldPost?.comments || []) {
+        if (comment.cloudSynced && comment.cloudId) continue;
+        if (remoteCommentIds.has(comment.id) || remoteCommentIds.has(comment.cloudId)) continue;
+        post.comments.push({ ...comment });
+      }
+      post.comments.sort((a, b) => a.ts - b.ts);
+    });
+    const remotePostIds = new Set(remotePosts.flatMap(post => [post.id, post.cloudId]));
     const unsyncedCircles = oldCircles.filter(circle => !circle.cloudSynced);
     const unsyncedAlbums = oldAlbums.filter(album => !album.cloudSynced);
-    const unsyncedPosts = oldPosts.filter(post => !post.cloudSynced);
+    const unsyncedPosts = oldPosts.filter(post =>
+      !post.cloudSynced && !remotePostIds.has(post.id) && !remotePostIds.has(post.cloudId)
+    );
 
     DB.circles = [...remoteCircles, ...unsyncedCircles];
     DB.albums = [...remoteAlbums, ...unsyncedAlbums];
@@ -1041,8 +1148,8 @@ function scheduleCloudPull() {
       render();
       setCloudStatus('synced', `Synced as ${cloudSession.user.email || 'your account'}.`);
     } catch (error) {
-      console.error('Realtime refresh failed:', error);
-      setCloudStatus('error', `Could not refresh shared content. ${cloudErrorMessage(error)}`);
+      console.error(`[${error?.table || 'sync'}] realtime refresh failed:`, error);
+      setCloudStatus('error', `Could not refresh shared content. [${error?.table || 'sync'}] ${cloudErrorMessage(error)}`);
     }
   }, 300);
 }
@@ -1472,9 +1579,16 @@ function requireGuestWriteAccess() {
 }
 
 function guestBannerHTML() {
+  const installInstruction = !appIsInstalled() && !deferredInstallPrompt
+    ? '<small class="guest-install-hint">Tap Share → Add to Home Screen to install Memora.</small>'
+    : '';
   return `<div class="guest-banner" role="status">
-    <span>Viewing as guest — Sign in to add photos &amp; react</span>
-    <button class="btn pri sm" type="button" data-act="guest-signin">Sign In</button>
+    <span>Viewing as guest — join to add photos &amp; react</span>
+    <div class="guest-banner-actions">
+      <button class="btn pri sm" type="button" data-act="guest-signin">Join Circle</button>
+      ${appIsInstalled() ? '' : `<button class="btn ghost sm" type="button" data-act="install-app">${I('download', 16)} Install Memora</button>`}
+      ${installInstruction}
+    </div>
   </div>`;
 }
 
@@ -1532,6 +1646,13 @@ const STORY_MIN_IMAGES = 10;
 const STORY_DELAY = 24 * 60 * 60 * 1000;
 const STORY_WINDOW = 24 * 60 * 60 * 1000;
 let deferredInstallPrompt = null;
+let appInstalled = false;
+
+function appIsInstalled() {
+  return appInstalled
+    || !!window.matchMedia?.('(display-mode: standalone)').matches
+    || navigator.standalone === true;
+}
 
 if (DB.pin) ui.locked = true;
 
@@ -1836,7 +1957,9 @@ function toggleQuickReaction(postId, photoIndex, button) {
     image.quickReactions = previous;
     image.quickReactionsPending = wasPending;
     refreshQuickReactionUI(post, photoIndex);
+    return;
   }
+  syncLocalChangesNow();
 }
 
 function postHTML(p) {
@@ -2628,11 +2751,34 @@ function stopVoicePlayer() {
 }
 
 async function voiceNoteUrl(comment) {
-  if (comment.audioLocalUrl) return comment.audioLocalUrl;
+  if (comment.audioLocalKey) {
+    try {
+      const blob = await readCachedMedia(comment.audioLocalKey);
+      if (blob) {
+        if (comment.audioLocalUrl?.startsWith('blob:')) URL.revokeObjectURL(comment.audioLocalUrl);
+        comment.audioLocalUrl = URL.createObjectURL(blob);
+        return comment.audioLocalUrl;
+      }
+    } catch (error) {
+      console.error('[voice-notes] local cache read failed:', error);
+      if (!comment.audioPath && !comment.audioUrl) throw error;
+    }
+  }
   if (comment.audioPath && cloudReady()) {
     const { data, error } = await supabaseClient.storage.from('voice-notes').createSignedUrl(comment.audioPath, 3600);
-    if (error) throw error;
-    if (!data?.signedUrl) throw new Error('Supabase did not return a signed voice-note URL.');
+    if (error) {
+      console.error('[voice-notes] createSignedUrl failed:', error);
+      error.table = 'voice-notes';
+      error.operation = 'createSignedUrl';
+      throw error;
+    }
+    if (!data?.signedUrl) {
+      const missingUrlError = new Error('Supabase did not return a signed voice-note URL.');
+      missingUrlError.table = 'voice-notes';
+      missingUrlError.operation = 'createSignedUrl';
+      console.error('[voice-notes] createSignedUrl failed:', missingUrlError);
+      throw missingUrlError;
+    }
     return data.signedUrl;
   }
   if (comment.audioUrl) return comment.audioUrl;
@@ -2648,8 +2794,8 @@ async function toggleVoicePlayback(postId, commentId, button) {
       activeVoicePlayer.audio.play().then(() => {
         if (activeVoicePlayer?.commentId === commentId) button.innerHTML = I('pause', 16);
       }).catch(error => {
-        console.error('Voice-note playback failed:', error);
-        toast('Could not play this voice note.');
+          console.error(`[${error?.table || 'voice-notes'}] voice-note playback failed:`, error);
+          toast(`Could not play this voice note. ${error?.table ? `[${error.table}] ${cloudErrorMessage(error)}` : ''}`);
       });
     } else {
       activeVoicePlayer.audio.pause();
@@ -2685,8 +2831,8 @@ async function toggleVoicePlayback(postId, commentId, button) {
     await audio.play();
     if (activeVoicePlayer === player) button.innerHTML = I('pause', 16);
   } catch (error) {
-    console.error('Voice-note playback failed:', error);
-    toast('Could not load this voice note. Please try again.');
+    console.error(`[${error?.table || 'voice-notes'}] voice-note playback failed:`, error);
+    toast(`Could not load this voice note. ${error?.table ? `[${error.table}] ${cloudErrorMessage(error)}` : 'Please try again.'}`);
   }
 }
 
@@ -2952,14 +3098,18 @@ function settingsSheet() {
       <div class="grow"><b>Biometric Unlock</b><small>Unavailable in this standalone app</small></div>
       <button class="sw" disabled aria-label="Biometric unlock unavailable" title="Biometric unlock requires device authenticator setup"><i></i></button>
     </div>
-    ${deferredInstallPrompt ? `<button class="btn ghost block" data-act="install-app" style="margin-top:10px">${I('download', 18)} Install Memora App</button>` : ''}
+    ${!appIsInstalled() && deferredInstallPrompt ? `<button class="btn ghost block" data-act="install-app" style="margin-top:10px">${I('download', 18)} Install Memora App</button>` : ''}
     ${DB.pin ? '<button class="btn ghost block" data-act="clear-pin" style="margin-top:8px">Remove PIN</button>' : ''}
     <button class="btn ghost block" data-act="lock-now" ${DB.pin ? '' : 'disabled'} style="margin-top:8px">Lock <span class="wordmark">memora</span></button>
     <button class="btn danger block" data-act="logout" style="margin-top:8px">Sign out</button>`);
 }
 
 async function installApp() {
-  if (!deferredInstallPrompt) return;
+  if (appIsInstalled()) return;
+  if (!deferredInstallPrompt) {
+    toast('Tap Share → Add to Home Screen to install Memora.');
+    return;
+  }
   const prompt = deferredInstallPrompt;
   try {
     await prompt.prompt();
@@ -2970,6 +3120,7 @@ async function installApp() {
     toast('Could not start installation. Try your browser menu.');
   } finally {
     deferredInstallPrompt = null;
+    render();
     if ($('#overlays [data-act="logout"]')) settingsSheet();
   }
 }
@@ -3982,9 +4133,17 @@ function renameSheet(kind, id, label) {
 function toggleLike(pid) {
   const post = postOf(pid);
   if (!post) return false;
+  const previousLikes = Array.isArray(post.likes) ? post.likes.slice() : [];
+  const previousPending = !!post.likesPending;
   post.likes = Array.isArray(post.likes) ? post.likes : [];
   post.likes = post.likes.includes(me()) ? post.likes.filter(id => id !== me()) : [...post.likes, me()];
-  saveDB();
+  post.likesPending = true;
+  if (!saveDB()) {
+    post.likes = previousLikes;
+    post.likesPending = previousPending;
+    return false;
+  }
+  syncLocalChangesNow();
   const liked = post.likes.includes(me());
   $$('[data-act="like"]').filter(button => button.dataset.pid === pid).forEach(button => {
     button.classList.toggle('on', liked);
@@ -4516,8 +4675,8 @@ async function handleSubmit(event) {
           text: '',
           ts: Date.now(),
           likes: [],
+          cloudSynced: false,
           audioLocalKey,
-          audioLocalUrl: draft.localUrl,
           audioMime: draft.mime,
           audioDuration: draft.duration
         };
@@ -4528,8 +4687,10 @@ async function handleSubmit(event) {
           if (submitButton) submitButton.disabled = false;
           return;
         }
+        if (draft.localUrl) URL.revokeObjectURL(draft.localUrl);
         ui.voiceDraft = null;
         ui.replyingTo = null;
+        syncLocalChangesNow();
         openCommentsSheet(post.id, !!ui.viewerReturn);
         return;
       }
@@ -4542,13 +4703,15 @@ async function handleSubmit(event) {
         u: me(),
         text,
         ts: Date.now(),
-        likes: []
+        likes: [],
+        cloudSynced: false
       });
       ui.replyingTo = null;
       if (!saveDB()) {
         post.comments.pop();
         return;
       }
+      syncLocalChangesNow();
       if (viewerComposer) {
         form.reset();
         const commentsLink = $('.viewer-comments-link');
@@ -4564,7 +4727,7 @@ async function handleSubmit(event) {
     }
   } catch (error) {
     console.error(`Memora form failed (${act}):`, error);
-    toast('Could not save your changes. Please try again.');
+    toast(`Could not save your changes${error?.table ? ` [${error.table}]` : ''}. ${cloudErrorMessage(error)}`);
   }
 }
 
@@ -4668,13 +4831,29 @@ document.addEventListener('input', handleInput);
 window.addEventListener('hashchange', render);
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();
+  if (appIsInstalled()) return;
   deferredInstallPrompt = event;
+  render();
   if ($('#overlays [data-act="logout"]')) settingsSheet();
 });
 window.addEventListener('appinstalled', () => {
+  appInstalled = true;
   deferredInstallPrompt = null;
+  render();
   if ($('#overlays [data-act="logout"]')) settingsSheet();
 });
+const standaloneDisplayQuery = window.matchMedia?.('(display-mode: standalone)');
+if (standaloneDisplayQuery?.addEventListener) {
+  standaloneDisplayQuery.addEventListener('change', event => {
+    if (event.matches) appInstalled = true;
+    render();
+  });
+} else if (standaloneDisplayQuery?.addListener) {
+  standaloneDisplayQuery.addListener(event => {
+    if (event.matches) appInstalled = true;
+    render();
+  });
+}
 window.addEventListener('online', () => {
   if (cloudReady()) syncCloudNow();
 });
