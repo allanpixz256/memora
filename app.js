@@ -697,7 +697,7 @@ async function syncLocalToCloud() {
         photo_id: anchorPhotoId,
         parent_comment_id: comment.parentId ? commentCloudIds.get(comment.parentId) || null : null,
         user_id: comment.u,
-        content: comment.text || null,
+        content: comment.text || '',
         audio_url: comment.audioUrl || null,
         audio_path: comment.audioPath || null,
         audio_duration: Number(comment.audioDuration) || null,
