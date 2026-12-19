@@ -324,11 +324,45 @@ async function existingCloudId(table, localId) {
 
 function logCloudWriteError(operation, table, payload, error) {
   if (!error) return;
+  error.table = table;
   console.error(`Supabase ${operation} failed for ${table}:`, {
     table,
     payloadKeys: Object.keys(payload),
     error
   });
+}
+
+async function writeCloudRow(table, payload, matchColumns, { ignoreExisting = false, returning = '' } = {}) {
+  const findExisting = async () => {
+    let query = supabaseClient.from(table).select('id');
+    for (const column of matchColumns) query = query.eq(column, payload[column]);
+    return await query.limit(1).maybeSingle();
+  };
+  const updateExisting = async existing => {
+    if (ignoreExisting) return { data: existing, error: null };
+    let query = supabaseClient.from(table).update(payload).eq('id', existing.id);
+    if (returning) query = query.select(returning).maybeSingle();
+    const result = await query;
+    logCloudWriteError('update', table, payload, result.error);
+    return result;
+  };
+
+  const lookup = await findExisting();
+  if (lookup.error) {
+    logCloudWriteError('select', table, payload, lookup.error);
+    return lookup;
+  }
+  if (lookup.data) return updateExisting(lookup.data);
+
+  let query = supabaseClient.from(table).insert(payload);
+  if (returning) query = query.select(returning).single();
+  const result = await query;
+  if (result.error?.code === '23505') {
+    const racedLookup = await findExisting();
+    if (!racedLookup.error && racedLookup.data) return updateExisting(racedLookup.data);
+  }
+  logCloudWriteError('insert', table, payload, result.error);
+  return result;
 }
 
 async function syncLocalToCloud() {
@@ -356,8 +390,7 @@ async function syncLocalToCloud() {
     color: account.color || '#3F3F46',
     updated_at: new Date().toISOString()
   };
-  const { error: profileError } = await supabaseClient.from('profiles').upsert(profileRow, { onConflict: 'id' });
-  logCloudWriteError('upsert', 'profiles', profileRow, profileError);
+  const { error: profileError } = await writeCloudRow('profiles', profileRow, ['id']);
   if (profileError) throw profileError;
   account.id = authId;
   account.cloudId = authId;
@@ -395,8 +428,7 @@ async function syncLocalToCloud() {
       invite_token: circle.inviteToken || null,
       created_by: effectiveOwnerId
     };
-    const { error: circleError } = await supabaseClient.from('circles').upsert(circleRow, { onConflict: 'id' });
-    logCloudWriteError('upsert', 'circles', circleRow, circleError);
+    const { error: circleError } = await writeCloudRow('circles', circleRow, ['id']);
     if (circleError) throw circleError;
 
     if (effectiveOwnerId === authId) {
@@ -438,8 +470,7 @@ async function syncLocalToCloud() {
       invite_token: album.inviteToken || null,
       created_by: isCloudUuid(album.createdBy) ? album.createdBy : authId
     };
-    const { error } = await supabaseClient.from('albums').upsert(row, { onConflict: 'id' });
-    logCloudWriteError('upsert', 'albums', row, error);
+    const { error } = await writeCloudRow('albums', row, ['id']);
     if (error) throw error;
     album.cloudSynced = true;
   }
@@ -508,11 +539,7 @@ async function syncLocalToCloud() {
           size: Number(image.size) || 0,
           created_at: new Date(post.ts).toISOString()
         };
-        const { data, error } = await supabaseClient.from('photos')
-          .upsert(row, { onConflict: 'post_id,position' })
-          .select('id')
-          .single();
-        logCloudWriteError('upsert', 'photos', row, error);
+        const { data, error } = await writeCloudRow('photos', row, ['post_id', 'position'], { returning: 'id' });
         if (error) throw error;
         image.cloudId = data.id;
         image.position = Number.isInteger(image.position) ? image.position : position;
@@ -533,11 +560,12 @@ async function syncLocalToCloud() {
             user_id: authId,
             emoji
           };
-          const { error } = await supabaseClient.from('photo_reactions').upsert(
+          const { error } = await writeCloudRow(
+            'photo_reactions',
             reactionRow,
-            { onConflict: 'photo_id,user_id,emoji', ignoreDuplicates: true }
+            ['photo_id', 'user_id', 'emoji'],
+            { ignoreExisting: true }
           );
-          logCloudWriteError('upsert', 'photo_reactions', reactionRow, error);
           if (error) throw error;
         } else {
           const { error } = await supabaseClient.from('photo_reactions').delete()
@@ -558,11 +586,12 @@ async function syncLocalToCloud() {
         user_id: authId,
         value: 'like'
       };
-      const { error } = await supabaseClient.from('reactions').upsert(
+      const { error } = await writeCloudRow(
+        'reactions',
         reactionRow,
-        { onConflict: 'post_id,user_id,value', ignoreDuplicates: true }
+        ['post_id', 'user_id', 'value'],
+        { ignoreExisting: true }
       );
-      logCloudWriteError('upsert', 'reactions', reactionRow, error);
       if (error) throw error;
     } else {
       const { error } = await supabaseClient.from('reactions').delete()
@@ -605,8 +634,7 @@ async function syncLocalToCloud() {
         audio_duration: Number(comment.audioDuration) || null,
         created_at: new Date(comment.ts).toISOString()
       };
-      const { error } = await supabaseClient.from('comments').upsert(commentRow, { onConflict: 'post_id,local_id' });
-      logCloudWriteError('upsert', 'comments', commentRow, error);
+      const { error } = await writeCloudRow('comments', commentRow, ['post_id', 'local_id']);
       if (error) throw error;
     }
     post.cloudSynced = true;
@@ -633,7 +661,7 @@ async function syncCloudNow() {
       setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
       if (!cloudFailureNotified) {
         cloudFailureNotified = true;
-        toast(`Cloud sync failed; changes are kept locally. ${cloudErrorMessage(error)}`);
+        toast(`Cloud sync failed; changes are kept locally. [${error?.table || 'sync'}] ${cloudErrorMessage(error)}`);
       }
       return false;
     } finally {
@@ -2267,6 +2295,7 @@ async function openShareSheet(cid, aid = '', button = null) {
   const originalButtonHTML = button?.innerHTML;
   let shareSyncError = null;
   let failureStage = 'cloud-item-resolution';
+  let failureTable = '';
   let shareFailureLogged = false;
   let syncTimeoutId = null;
   const logShareFailure = error => {
@@ -2329,6 +2358,7 @@ async function openShareSheet(cid, aid = '', button = null) {
     failureStage = 'share-token-generation';
     const token = shareItem.inviteToken || shareTokenForNewLink();
     failureStage = 'share-token-save';
+    failureTable = table;
     const sharePayload = { is_link_shared: true, invite_token: token };
     const { error, count } = await supabaseClient.from(table)
       .update(sharePayload, { count: 'exact' })
@@ -2346,7 +2376,7 @@ async function openShareSheet(cid, aid = '', button = null) {
       setCloudStatus('error', `Sync failed; your device copy is kept. ${cloudErrorMessage(error)}`);
     }
     logShareFailure(error);
-    toast(`Could not create the share link: ${cloudErrorMessage(error)}`);
+    toast(`Could not create the share link: [${error?.table || failureTable || 'sync'}] ${cloudErrorMessage(error)}`);
   } finally {
     clearTimeout(syncTimeoutId);
     if (button) {
