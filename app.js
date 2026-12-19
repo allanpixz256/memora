@@ -322,6 +322,15 @@ async function existingCloudId(table, localId) {
   return data?.id || null;
 }
 
+function logCloudWriteError(operation, table, payload, error) {
+  if (!error) return;
+  console.error(`Supabase ${operation} failed for ${table}:`, {
+    table,
+    payloadKeys: Object.keys(payload),
+    error
+  });
+}
+
 async function syncLocalToCloud() {
   const authUser = cloudSession.user;
   const authId = authUser.id;
@@ -348,6 +357,7 @@ async function syncLocalToCloud() {
     updated_at: new Date().toISOString()
   };
   const { error: profileError } = await supabaseClient.from('profiles').upsert(profileRow, { onConflict: 'id' });
+  logCloudWriteError('upsert', 'profiles', profileRow, profileError);
   if (profileError) throw profileError;
   account.id = authId;
   account.cloudId = authId;
@@ -386,6 +396,7 @@ async function syncLocalToCloud() {
       created_by: effectiveOwnerId
     };
     const { error: circleError } = await supabaseClient.from('circles').upsert(circleRow, { onConflict: 'id' });
+    logCloudWriteError('upsert', 'circles', circleRow, circleError);
     if (circleError) throw circleError;
 
     if (effectiveOwnerId === authId) {
@@ -393,11 +404,13 @@ async function syncLocalToCloud() {
         .select('user_id').eq('circle_id', circle.cloudId).eq('user_id', authId).maybeSingle();
       if (memberLookupError) throw memberLookupError;
       if (!existingMember) {
-        const { error: memberError } = await supabaseClient.from('circle_members').insert({
+        const memberRow = {
           circle_id: circle.cloudId,
           user_id: authId,
           role: 'owner'
-        });
+        };
+        const { error: memberError } = await supabaseClient.from('circle_members').insert(memberRow);
+        if (memberError?.code !== '23505') logCloudWriteError('insert', 'circle_members', memberRow, memberError);
         if (memberError && memberError.code !== '23505') throw memberError;
       }
     }
@@ -426,6 +439,7 @@ async function syncLocalToCloud() {
       created_by: isCloudUuid(album.createdBy) ? album.createdBy : authId
     };
     const { error } = await supabaseClient.from('albums').upsert(row, { onConflict: 'id' });
+    logCloudWriteError('upsert', 'albums', row, error);
     if (error) throw error;
     album.cloudSynced = true;
   }
@@ -498,6 +512,7 @@ async function syncLocalToCloud() {
           .upsert(row, { onConflict: 'post_id,position' })
           .select('id')
           .single();
+        logCloudWriteError('upsert', 'photos', row, error);
         if (error) throw error;
         image.cloudId = data.id;
         image.position = Number.isInteger(image.position) ? image.position : position;
@@ -513,11 +528,16 @@ async function syncLocalToCloud() {
       for (const emoji of QUICK_REACTION_EMOJIS) {
         const active = currentReactions.some(reaction => reaction.userId === authId && reaction.emoji === emoji);
         if (active) {
-          const { error } = await supabaseClient.from('photo_reactions').upsert({
+          const reactionRow = {
             photo_id: image.cloudId,
             user_id: authId,
             emoji
-          }, { onConflict: 'photo_id,user_id,emoji', ignoreDuplicates: true });
+          };
+          const { error } = await supabaseClient.from('photo_reactions').upsert(
+            reactionRow,
+            { onConflict: 'photo_id,user_id,emoji', ignoreDuplicates: true }
+          );
+          logCloudWriteError('upsert', 'photo_reactions', reactionRow, error);
           if (error) throw error;
         } else {
           const { error } = await supabaseClient.from('photo_reactions').delete()
@@ -531,13 +551,18 @@ async function syncLocalToCloud() {
     }
 
     if ((post.likes || []).includes(authId)) {
-      const { error } = await supabaseClient.from('reactions').upsert({
+      const reactionRow = {
         id: cloudUuid(),
         post_id: post.cloudId,
         photo_id: anchorPhotoId,
         user_id: authId,
         value: 'like'
-      }, { onConflict: 'post_id,user_id,value', ignoreDuplicates: true });
+      };
+      const { error } = await supabaseClient.from('reactions').upsert(
+        reactionRow,
+        { onConflict: 'post_id,user_id,value', ignoreDuplicates: true }
+      );
+      logCloudWriteError('upsert', 'reactions', reactionRow, error);
       if (error) throw error;
     } else {
       const { error } = await supabaseClient.from('reactions').delete()
@@ -567,7 +592,7 @@ async function syncLocalToCloud() {
         comment.audioPath = uploadedAudio.path;
         comment.audioMime = mime;
       }
-      const { error } = await supabaseClient.from('comments').upsert({
+      const commentRow = {
         id: comment.cloudId,
         local_id: comment.id,
         post_id: post.cloudId,
@@ -579,7 +604,9 @@ async function syncLocalToCloud() {
         audio_path: comment.audioPath || null,
         audio_duration: Number(comment.audioDuration) || null,
         created_at: new Date(comment.ts).toISOString()
-      }, { onConflict: 'post_id,local_id' });
+      };
+      const { error } = await supabaseClient.from('comments').upsert(commentRow, { onConflict: 'post_id,local_id' });
+      logCloudWriteError('upsert', 'comments', commentRow, error);
       if (error) throw error;
     }
     post.cloudSynced = true;
@@ -2302,9 +2329,11 @@ async function openShareSheet(cid, aid = '', button = null) {
     failureStage = 'share-token-generation';
     const token = shareItem.inviteToken || shareTokenForNewLink();
     failureStage = 'share-token-save';
+    const sharePayload = { is_link_shared: true, invite_token: token };
     const { error, count } = await supabaseClient.from(table)
-      .update({ is_link_shared: true, invite_token: token }, { count: 'exact' })
+      .update(sharePayload, { count: 'exact' })
       .eq('id', cloudId);
+    logCloudWriteError('update', table, sharePayload, error);
     if (error) throw error;
     if (count !== 1) throw new Error('The share setting was not saved. Check your circle permissions and try again.');
     shareItem.isLinkShared = true;
