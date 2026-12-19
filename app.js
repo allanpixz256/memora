@@ -325,8 +325,10 @@ async function existingCloudId(table, localId) {
 function logCloudWriteError(operation, table, payload, error) {
   if (!error) return;
   error.table = table;
+  error.operation = operation;
   console.error(`Supabase ${operation} failed for ${table}:`, {
     table,
+    operation,
     payloadKeys: Object.keys(payload),
     error
   });
@@ -2295,14 +2297,21 @@ async function openShareSheet(cid, aid = '', button = null) {
   const originalButtonHTML = button?.innerHTML;
   let shareSyncError = null;
   let failureStage = 'cloud-item-resolution';
-  let failureTable = '';
+  let failureTable = aid ? 'albums' : 'circles';
+  let failureOperation = '';
   let shareFailureLogged = false;
   let syncTimeoutId = null;
   const logShareFailure = error => {
     if (shareFailureLogged) return;
     shareFailureLogged = true;
     const circle = DB.circles.find(item => item.id === c.id) || c;
-    console.error('Could not create share link:', error, {
+    const table = error?.table || failureTable;
+    const operation = error?.operation || failureOperation || failureStage;
+    console.error('Could not create share link:', {
+      table,
+      operation,
+      supabaseError: error?.code ? error : null,
+      error,
       circle: {
         id: circle.id,
         cloudId: circle.cloudId,
@@ -2312,8 +2321,7 @@ async function openShareSheet(cid, aid = '', button = null) {
       },
       failureStage,
       syncError: shareSyncError,
-      shareTokenError: failureStage === 'share-token-generation' || failureStage === 'share-token-save' ? error : null,
-      error
+      shareTokenError: failureStage === 'share-token-generation' || failureStage === 'share-token-save' ? error : null
     });
   };
   try {
@@ -2343,6 +2351,7 @@ async function openShareSheet(cid, aid = '', button = null) {
       ? DB.albums.find(item => item.id === album.id)
       : DB.circles.find(item => item.id === c.id);
     const table = album ? 'albums' : 'circles';
+    failureTable = table;
     const cloudId = shareItem?.cloudId;
     if (!cloudId) {
       const itemName = album ? 'album' : 'circle';
@@ -2358,7 +2367,7 @@ async function openShareSheet(cid, aid = '', button = null) {
     failureStage = 'share-token-generation';
     const token = shareItem.inviteToken || shareTokenForNewLink();
     failureStage = 'share-token-save';
-    failureTable = table;
+    failureOperation = 'update';
     const sharePayload = { is_link_shared: true, invite_token: token };
     const { error, count } = await supabaseClient.from(table)
       .update(sharePayload, { count: 'exact' })
